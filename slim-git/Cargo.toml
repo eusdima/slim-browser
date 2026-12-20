@@ -1,0 +1,29 @@
+[package]
+name = "slim-git"
+version = "0.1.0"
+edition = "2024"
+description = "Sub-millisecond native Git client, zero-push machine-to-machine Shadow Sync, and Agentic MCP server"
+
+[lib]
+name = "slim_git"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slim-git"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+ignore = "0.4"
+libc = "0.2"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

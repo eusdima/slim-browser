@@ -1,0 +1,15 @@
+[package]
+name = "slim-term-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+slim-term-proto.workspace = true
+slim-term-index.workspace = true
+libc.workspace = true
+memchr.workspace = true
+regex.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true

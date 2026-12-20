@@ -1,0 +1,16 @@
+[package]
+name = "slim-term-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+slim-term-proto = { workspace = true }
+ignore = { workspace = true }
+# frizbee 0.3 in root Cargo.toml requires nightly `#![feature(portable_simd)]`;
+# frizbee 0.13 compiles on stable Rust 1.94.0 with native ARM64 NEON SIMD.
+frizbee = "0.13"
+memchr = { workspace = true }
+regex = { workspace = true }
+rustc-hash = { workspace = true }
+libc = { workspace = true }

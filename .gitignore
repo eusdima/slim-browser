@@ -6,4 +6,6 @@ bin/lightpanda
 *.xcodeproj
 *.xcworkspace
 DerivedData/
+target/
+**/target/
 /tmp/
