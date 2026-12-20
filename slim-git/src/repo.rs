@@ -49,6 +49,26 @@ pub struct CommitInfo {
     pub subject: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_sha: String,
+    pub new_sha: String,
+    pub status: String,
+    pub path: String,
+    pub dst_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyDiffReport {
+    pub ok: bool,
+    pub base: String,
+    pub candidate: String,
+    pub entries: Vec<DiffEntry>,
+    pub forbidden_renames_detected: Vec<String>,
+}
+
 /// Resolves the real git binary once, bypassing macOS's slow `/usr/bin/git` `xcrun` shim (~30 ms saved per call).
 pub fn real_git_path() -> &'static PathBuf {
     static GIT_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -638,4 +658,158 @@ pub fn git_diff(root: &Path, target: Option<&str>, max_chars: Option<usize>) -> 
         ));
     }
     Ok(out)
+}
+
+/// Fail-closed verified diff between `base` and `candidate` using
+/// `git diff --no-renames --raw -z <base> <candidate> --`.
+/// Rejects any non-zero git exit, malformed NUL-delimited record, rename/copy status,
+/// or forbidden `(old_path, new_path)` pair appearing as `D <old_path>` + `A <new_path>`.
+pub fn verify_diff(
+    root: &Path,
+    base: &str,
+    candidate: &str,
+    forbidden_renames: &[(String, String)],
+) -> Result<VerifyDiffReport, String> {
+    let output = Command::new(real_git_path())
+        .current_dir(root)
+        .args([
+            "diff",
+            "--no-renames",
+            "--raw",
+            "-z",
+            base,
+            candidate,
+            "--",
+        ])
+        .output()
+        .map_err(|e| format!("failed to execute git diff --no-renames --raw -z: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "git diff --no-renames --raw -z {base} {candidate} failed (exit {:?}): {detail}",
+            output.status.code()
+        ));
+    }
+
+    let mut entries = Vec::new();
+    let mut rest = output.stdout.as_slice();
+    while !rest.is_empty() {
+        let Some(header_nul) = rest.iter().position(|&b| b == 0) else {
+            return Err(
+                "malformed git diff --raw -z output: missing NUL terminator after header"
+                    .to_string(),
+            );
+        };
+        let header = std::str::from_utf8(&rest[..header_nul])
+            .map_err(|e| format!("malformed git diff --raw -z header utf-8: {e}"))?;
+        rest = &rest[header_nul + 1..];
+
+        let Some(body) = header.strip_prefix(':') else {
+            return Err(format!(
+                "malformed git diff --raw -z header (missing leading ':'): {header}"
+            ));
+        };
+        let parts: Vec<&str> = body.split_whitespace().collect();
+        if parts.len() != 5 {
+            return Err(format!(
+                "malformed git diff --raw -z header (expected 5 fields, got {}): {header}",
+                parts.len()
+            ));
+        }
+        let old_mode = parts[0].to_string();
+        let new_mode = parts[1].to_string();
+        let old_sha = parts[2].to_string();
+        let new_sha = parts[3].to_string();
+        let status = parts[4].to_string();
+        if status.is_empty() {
+            return Err(format!("malformed git diff --raw -z header: empty status in {header}"));
+        }
+
+        let Some(path_nul) = rest.iter().position(|&b| b == 0) else {
+            return Err(format!(
+                "malformed git diff --raw -z output: missing NUL-terminated path after {header}"
+            ));
+        };
+        let path = std::str::from_utf8(&rest[..path_nul])
+            .map_err(|e| format!("malformed git diff --raw -z path utf-8: {e}"))?
+            .to_string();
+        rest = &rest[path_nul + 1..];
+        if path.is_empty() {
+            return Err("malformed git diff --raw -z output: empty path".to_string());
+        }
+
+        let dst_path = if status.starts_with('R') || status.starts_with('C') {
+            let Some(dst_nul) = rest.iter().position(|&b| b == 0) else {
+                return Err(format!(
+                    "malformed git diff --raw -z output: missing destination path for {status} {path}"
+                ));
+            };
+            let dst = std::str::from_utf8(&rest[..dst_nul])
+                .map_err(|e| format!("malformed git diff --raw -z dst_path utf-8: {e}"))?
+                .to_string();
+            rest = &rest[dst_nul + 1..];
+            if dst.is_empty() {
+                return Err(format!(
+                    "malformed git diff --raw -z output: empty destination path for {status} {path}"
+                ));
+            }
+            Some(dst)
+        } else {
+            None
+        };
+
+        entries.push(DiffEntry {
+            old_mode,
+            new_mode,
+            old_sha,
+            new_sha,
+            status,
+            path,
+            dst_path,
+        });
+    }
+
+    for entry in &entries {
+        if entry.status.starts_with('R') || entry.status.starts_with('C') {
+            return Err(format!(
+                "disallowed rename/copy status '{}' detected for '{}'",
+                entry.status, entry.path
+            ));
+        }
+    }
+
+    let mut deleted: FxHashSet<&str> = FxHashSet::default();
+    let mut added: FxHashSet<&str> = FxHashSet::default();
+    for entry in &entries {
+        if entry.status == "D" {
+            deleted.insert(entry.path.as_str());
+        } else if entry.status == "A" {
+            added.insert(entry.path.as_str());
+        }
+    }
+
+    let mut forbidden_renames_detected = Vec::new();
+    for (old_path, new_path) in forbidden_renames {
+        if deleted.contains(old_path.as_str()) && added.contains(new_path.as_str()) {
+            forbidden_renames_detected.push(format!("{old_path} -> {new_path}"));
+        }
+    }
+
+    if !forbidden_renames_detected.is_empty() {
+        return Err(format!(
+            "forbidden rename(s) detected: {}",
+            forbidden_renames_detected.join(", ")
+        ));
+    }
+
+    Ok(VerifyDiffReport {
+        ok: true,
+        base: base.to_string(),
+        candidate: candidate.to_string(),
+        entries,
+        forbidden_renames_detected,
+    })
 }

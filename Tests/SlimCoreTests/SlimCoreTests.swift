@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import XCTest
@@ -372,5 +373,407 @@ final class SlimCoreTests: XCTestCase {
         XCTAssertEqual(predicted.count, 2)
         XCTAssertEqual(predicted[0], "https://news.ycombinator.com/item?id=2")
         XCTAssertEqual(predicted[1], "https://news.ycombinator.com/item?id=1")
+    }
+
+    // MARK: - 7. Hardened BFC Browser Mode Tests
+
+    func testHardenedURLAllowlist() {
+        let cfg = HardenedConfig(enabled: true, bearerToken: "test-secret")
+
+        XCTAssertTrue(cfg.isURLAllowed("http://127.0.0.1:4176/board"))
+        XCTAssertTrue(cfg.isURLAllowed("https://127.0.0.1:4176/api/v1"))
+        XCTAssertTrue(cfg.isURLAllowed("http://127.0.0.1:4176"))
+
+        XCTAssertFalse(cfg.isURLAllowed("https://example.com"))
+        XCTAssertFalse(cfg.isURLAllowed("http://localhost:4176"))
+        XCTAssertFalse(cfg.isURLAllowed("http://127.0.0.1:4177"))
+        XCTAssertFalse(cfg.isURLAllowed("http://127.0.0.1:4176@evil.com"))
+        XCTAssertFalse(cfg.isURLAllowed("http://user:pass@127.0.0.1:4176/board"))
+        XCTAssertFalse(cfg.isURLAllowed("file:///etc/passwd"))
+        XCTAssertFalse(cfg.isURLAllowed("javascript:alert(1)"))
+
+        // Non-hardened mode allows any URL
+        XCTAssertTrue(HardenedConfig.disabled.isURLAllowed("https://example.com"))
+        XCTAssertTrue(HardenedConfig.disabled.isURLAllowed("file:///etc/passwd"))
+
+        // Constant-time bearer token check
+        XCTAssertTrue(cfg.matchesBearerToken("Bearer test-secret"))
+        XCTAssertFalse(cfg.matchesBearerToken("Bearer wrong-secret"))
+        XCTAssertFalse(cfg.matchesBearerToken("test-secret"))
+        XCTAssertFalse(cfg.matchesBearerToken(nil))
+    }
+
+    func testHardenedLightpandaDisabled() async throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("slim-lp-\(UUID().uuidString)", isDirectory: true)
+        let dbPath = tmpDir.appendingPathComponent("vault.sqlite").path
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vault = try SessionVault(dbPath: dbPath)
+        let cfg = HardenedConfig(enabled: true, bearerToken: "test-token")
+        // Pass an existing executable path to confirm hardened mode disables Lightpanda unconditionally
+        let lp = LightpandaEngine(vault: vault, binaryPath: "/bin/sh", hardened: cfg)
+
+        XCTAssertFalse(lp.isAvailable(), "Lightpanda must report unavailable in hardened mode")
+
+        do {
+            try await lp.ensureRunning()
+            XCTFail("Expected ensureRunning() to throw in hardened mode")
+        } catch let err as SlimError {
+            if case .engineUnavailable(let msg) = err {
+                XCTAssertTrue(msg.contains("--bfc-hardened"))
+            } else {
+                XCTFail("Expected SlimError.engineUnavailable, got \(err)")
+            }
+        }
+    }
+
+    func testHardenedControlServerAuthSocketPermissionsAndNoTCP() async throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("slim-cs-\(UUID().uuidString)", isDirectory: true)
+        let dbPath = tmpDir.appendingPathComponent("vault.sqlite").path
+        let sockPath = "/tmp/slim-h-\(UUID().uuidString.prefix(8)).sock"
+        defer {
+            unlink(sockPath)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+
+        let token = "bfc-unit-test-token-0123456789abcdef"
+        let cfg = HardenedConfig(enabled: true, bearerToken: token)
+        let coord = try await BrowserCoordinator.create(dbPath: dbPath, hardened: cfg)
+
+        // Pick an unused TCP port to verify hardened mode does NOT listen on TCP
+        let unusedPort = try Self.pickUnusedLocalTCPPort()
+        let server = ControlServer(coordinator: coord, socketPath: sockPath, httpPort: unusedPort, hardened: cfg)
+        try server.start()
+        defer { server.stop() }
+
+        // 1. Verify Unix socket permissions are 0660
+        var st = stat()
+        XCTAssertEqual(stat(sockPath, &st), 0, "Expected Unix socket to exist at \(sockPath)")
+        XCTAssertEqual(st.st_mode & 0o777, mode_t(0o660), "Expected Unix socket mode 0660")
+
+        // 2. Verify TCP port is NOT listening
+        XCTAssertFalse(Self.canConnectLocalTCP(port: unusedPort), "Hardened ControlServer must NOT listen on TCP")
+
+        // 3. Unauthenticated request -> 401 Unauthorized
+        let unauth = try Self.sendUnixHTTP(
+            socketPath: sockPath,
+            rawRequest: "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(unauth.status, 401)
+
+        // 4. Wrong bearer token -> 401 Unauthorized
+        let badAuth = try Self.sendUnixHTTP(
+            socketPath: sockPath,
+            rawRequest: "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(badAuth.status, 401)
+
+        // 5. Valid bearer token over Unix socket (same-UID LOCAL_PEERCRED) -> 200 OK
+        let validAuth = try Self.sendUnixHTTP(
+            socketPath: sockPath,
+            rawRequest: "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(token)\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(validAuth.status, 200)
+        XCTAssertTrue(validAuth.body.contains("\"ok\":true"), "Expected health payload ok:true, got: \(validAuth.body)")
+
+        await coord.shutdown()
+    }
+
+    func testHardenedTier0BlocksDisallowedURLAndRedirect() async throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("slim-t0-\(UUID().uuidString)", isDirectory: true)
+        let dbPath = tmpDir.appendingPathComponent("vault.sqlite").path
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vault = try SessionVault(dbPath: dbPath)
+
+        // Start a tiny local HTTP server on 127.0.0.1:<ephemeralPort>
+        let server = try LocalTestHTTPServer()
+        defer { server.stop() }
+
+        let port = Int(server.port)
+        let cfg = HardenedConfig(
+            enabled: true,
+            bearerToken: "test-token",
+            allowedHost: "127.0.0.1",
+            allowedPort: port
+        )
+        let tier0 = Tier0Engine(vault: vault, hardened: cfg)
+
+        // 1. Disallowed external URL must be rejected immediately
+        do {
+            _ = try await tier0.open(tabId: "t-ext", url: "https://example.com", profile: "default")
+            XCTFail("Expected disallowed URL https://example.com to throw")
+        } catch let err as SlimError {
+            if case .invalidURL(let msg) = err {
+                XCTAssertTrue(msg.contains("--bfc-hardened"))
+            } else {
+                XCTFail("Expected SlimError.invalidURL, got \(err)")
+            }
+        }
+
+        // 2. Disallowed port on 127.0.0.1 must be rejected
+        do {
+            _ = try await tier0.open(tabId: "t-port", url: "http://127.0.0.1:\(port + 1)/ok", profile: "default")
+            XCTFail("Expected disallowed port to throw")
+        } catch let err as SlimError {
+            if case .invalidURL = err {
+                // expected
+            } else {
+                XCTFail("Expected SlimError.invalidURL, got \(err)")
+            }
+        }
+
+        // 3. Allowed URL returns 200 OK
+        let okSnap = try await tier0.open(tabId: "t-ok", url: "http://127.0.0.1:\(port)/ok", profile: "default")
+        XCTAssertEqual(okSnap.title, "BFC OK")
+
+        // 4. HTTP 302 redirect to disallowed target must be blocked (not followed)
+        do {
+            _ = try await tier0.open(tabId: "t-redir", url: "http://127.0.0.1:\(port)/redir", profile: "default")
+            XCTFail("Expected 302 redirect to disallowed target to throw")
+        } catch let err as SlimError {
+            if case .invalidURL(let msg) = err {
+                XCTAssertTrue(msg.contains("--bfc-hardened"))
+            } else {
+                XCTFail("Expected SlimError.invalidURL on blocked redirect, got \(err)")
+            }
+        }
+
+        // 5. HTTP 302 redirect to allowed target succeeds
+        let redirOK = try await tier0.open(tabId: "t-redir-ok", url: "http://127.0.0.1:\(port)/redir-allowed", profile: "default")
+        XCTAssertEqual(redirOK.title, "BFC OK")
+    }
+
+    // MARK: - Test Socket Helpers
+
+    private static func pickUnusedLocalTCPPort() throws -> UInt16 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw SlimError.protocolError("socket() failed") }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { throw SlimError.protocolError("bind() failed") }
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len)
+            }
+        }
+        guard nameRes == 0 else { throw SlimError.protocolError("getsockname() failed") }
+        return UInt16(bigEndian: boundAddr.sin_port)
+    }
+
+    private static func canConnectLocalTCP(port: UInt16) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
+    private static func sendUnixHTTP(socketPath: String, rawRequest: String) throws -> (status: Int, body: String) {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw SlimError.protocolError("AF_UNIX socket failed") }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for (i, b) in pathBytes.enumerated() {
+                rawBuf[i] = b
+            }
+            rawBuf[pathBytes.count] = 0
+        }
+
+        let connRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connRes == 0 else {
+            throw SlimError.protocolError("AF_UNIX connect failed (errno=\(errno))")
+        }
+
+        let reqBytes = Array(rawRequest.utf8)
+        reqBytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var sent = 0
+            while sent < reqBytes.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), reqBytes.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+
+        var respData = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                respData.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+
+        let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let range = respData.range(of: delimiter) else {
+            throw SlimError.protocolError("Malformed HTTP response")
+        }
+        let headerStr = String(data: respData[..<range.lowerBound], encoding: .utf8) ?? ""
+        let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let status = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        let body = String(data: respData[range.upperBound...], encoding: .utf8) ?? ""
+        return (status, body)
+    }
+}
+
+// MARK: - Minimal Local POSIX HTTP Test Server for Redirect Verification
+
+private final class LocalTestHTTPServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let queue = DispatchQueue(label: "com.slim.test.httpserver", qos: .userInitiated)
+    private let lock = NSLock()
+    private var stopped = false
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw SlimError.protocolError("test server socket() failed") }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            Darwin.close(fd)
+            throw SlimError.protocolError("test server bind() failed")
+        }
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len)
+            }
+        }
+        let boundPort = UInt16(bigEndian: boundAddr.sin_port)
+
+        guard Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw SlimError.protocolError("test server listen() failed")
+        }
+
+        self.listenFD = fd
+        self.port = boundPort
+
+        queue.async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let alreadyStopped = stopped
+        stopped = true
+        lock.unlock()
+        if !alreadyStopped {
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            var peer = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &peer) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFD, sockPtr, &len)
+                }
+            }
+            if clientFD < 0 {
+                lock.lock()
+                let isStopped = stopped
+                lock.unlock()
+                if isStopped || errno == EBADF || errno == EINVAL { break }
+                continue
+            }
+
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+            let reqStr = n > 0 ? (String(bytes: buf[0..<n], encoding: .utf8) ?? "") : ""
+            let firstLine = reqStr.components(separatedBy: "\r\n").first ?? ""
+            let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+
+            let response: String
+            if path == "/redir" {
+                response = "HTTP/1.1 302 Found\r\nLocation: https://example.com/blocked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if path == "/redir-allowed" {
+                response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                let html = "<!DOCTYPE html><html><head><title>BFC OK</title></head><body><main><h1>Allowed</h1></main></body></html>"
+                response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+            }
+
+            let bytes = Array(response.utf8)
+            bytes.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var sent = 0
+                while sent < bytes.count {
+                    let w = Darwin.send(clientFD, base.advanced(by: sent), bytes.count - sent, 0)
+                    if w <= 0 { break }
+                    sent += w
+                }
+            }
+            Darwin.close(clientFD)
+        }
     }
 }

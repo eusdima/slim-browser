@@ -1,5 +1,7 @@
 use slim_git::mcp::run_mcp_server;
-use slim_git::repo::{fast_status, find_git_root, git_diff, read_commit_log, read_head, run_git};
+use slim_git::repo::{
+    fast_status, find_git_root, git_diff, read_commit_log, read_head, run_git, verify_diff,
+};
 use slim_git::shadow::{
     add_peer, apply_peer, create_shadow_snapshot, diff_peer, list_peers, remove_peer,
     restore_snapshot, serve, sync_pull, sync_push,
@@ -21,6 +23,7 @@ USAGE:
   slim-git status [--json]
   slim-git log [-n <count>] [--json]
   slim-git diff [target]
+  slim-git verify-diff <base> <cand> [--forbid-rename old:new] [--json]
   slim-git snapshot [message]
   slim-git restore <ref_or_sha>
   slim-git commit -m <message> [-a]
@@ -30,8 +33,8 @@ USAGE:
   slim-git serve [--port 9449] [--repo <path>]
   slim-git sync [push|pull|diff|apply] <peer>
   slim-git watch <peer> [--interval 5]
-  slim-git wt spawn <name> [--with-cache] [--json]
-  slim-git wt warm [count] [--with-cache]
+  slim-git wt spawn <name> [--with-cache] [--no-push] [--json]
+  slim-git wt warm [count] [--with-cache] [--no-push]
   slim-git wt list|conflicts|diff <name>|merge <name>|rm <name>|gc [--json]
   slim-git mcp",
         env!("CARGO_PKG_VERSION")
@@ -143,6 +146,72 @@ fn run(args: &[String]) -> Result<(), String> {
             let target = rest.first().map(|s| s.as_str());
             let out = git_diff(&root, target, None)?;
             print!("{out}");
+            Ok(())
+        }
+        "verify-diff" => {
+            let root = find_git_root(&PathBuf::from("."))?;
+            let mut positional: Vec<String> = Vec::new();
+            let mut forbidden: Vec<(String, String)> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => {
+                        i += 1;
+                    }
+                    "--forbid-rename" => {
+                        if i + 1 >= rest.len() {
+                            return Err("missing argument after --forbid-rename (expected old:new)".to_string());
+                        }
+                        let spec = &rest[i + 1];
+                        let (old_p, new_p) = spec.split_once(':').ok_or_else(|| {
+                            format!("invalid --forbid-rename '{spec}': expected old:new")
+                        })?;
+                        if old_p.is_empty() || new_p.is_empty() {
+                            return Err(format!("invalid --forbid-rename '{spec}': empty path"));
+                        }
+                        forbidden.push((old_p.to_string(), new_p.to_string()));
+                        i += 2;
+                    }
+                    other if other.starts_with("--forbid-rename=") => {
+                        let spec = &other["--forbid-rename=".len()..];
+                        let (old_p, new_p) = spec.split_once(':').ok_or_else(|| {
+                            format!("invalid --forbid-rename '{spec}': expected old:new")
+                        })?;
+                        if old_p.is_empty() || new_p.is_empty() {
+                            return Err(format!("invalid --forbid-rename '{spec}': empty path"));
+                        }
+                        forbidden.push((old_p.to_string(), new_p.to_string()));
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown verify-diff flag: {other}"));
+                    }
+                    other => {
+                        positional.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            if positional.len() != 2 {
+                return Err(
+                    "usage: slim-git verify-diff <base> <cand> [--forbid-rename old:new] [--json]"
+                        .to_string(),
+                );
+            }
+            let report = verify_diff(&root, &positional[0], &positional[1], &forbidden)?;
+            if want_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "verify-diff OK: {}..{} ({} entries)",
+                    report.base,
+                    report.candidate,
+                    report.entries.len()
+                );
+                for e in &report.entries {
+                    println!("  {} {}", e.status, e.path);
+                }
+            }
             Ok(())
         }
         "snapshot" => {
@@ -360,24 +429,34 @@ fn run(args: &[String]) -> Result<(), String> {
             let root = find_git_root(&PathBuf::from("."))?;
             let action = rest.first().map(|s| s.as_str()).unwrap_or("list");
             let with_cache = rest.iter().any(|a| a == "--with-cache");
+            let no_push = rest.iter().any(|a| a == "--no-push");
             match action {
                 "spawn" => {
-                    let name = rest.get(1).ok_or_else(|| "usage: slim-git wt spawn <name> [--with-cache]".to_string())?;
-                    let info = spawn_worktree(&root, name, with_cache)?;
+                    let name = rest.get(1).ok_or_else(|| {
+                        "usage: slim-git wt spawn <name> [--with-cache] [--no-push]".to_string()
+                    })?;
+                    let info = spawn_worktree(&root, name, with_cache, no_push)?;
                     if want_json {
                         println!("{}", serde_json::to_string_pretty(&info).unwrap());
                     } else {
                         println!(
-                            "Spawned CoW worktree '{}' at {} ({} µs, pool={}, cache={})",
-                            info.name, info.path, info.duration_us, info.from_pool, info.with_cache
+                            "Spawned CoW worktree '{}' at {} ({} µs, pool={}, cache={}, no_push={})",
+                            info.name,
+                            info.path,
+                            info.duration_us,
+                            info.from_pool,
+                            info.with_cache,
+                            info.no_push
                         );
                     }
                     Ok(())
                 }
                 "warm" => {
                     let count: usize = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
-                    let created = warm_pool(&root, count, with_cache)?;
-                    println!("Warmed {created} APFS CoW worktree slot(s) (cache={with_cache})");
+                    let created = warm_pool(&root, count, with_cache, no_push)?;
+                    println!(
+                        "Warmed {created} APFS CoW worktree slot(s) (cache={with_cache}, no_push={no_push})"
+                    );
                     Ok(())
                 }
                 "list" => {

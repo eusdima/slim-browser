@@ -6,6 +6,7 @@ import UserNotifications
 public actor BrowserCoordinator {
     public let vault: SessionVault
     public let memoryMonitor: MemoryMonitor
+    public let hardened: HardenedConfig
 
     private let tier0: Tier0Engine
     private let lightpanda: LightpandaEngine
@@ -23,12 +24,14 @@ public actor BrowserCoordinator {
         memoryMonitor: MemoryMonitor,
         webkit: WebKitEngine,
         lightpandaBinaryPath: String? = nil,
-        lightpandaPort: UInt16 = SlimConstants.defaultLightpandaPort
+        lightpandaPort: UInt16 = SlimConstants.defaultLightpandaPort,
+        hardened: HardenedConfig = .disabled
     ) {
         self.vault = vault
         self.memoryMonitor = memoryMonitor
-        self.tier0 = Tier0Engine(vault: vault)
-        self.lightpanda = LightpandaEngine(vault: vault, binaryPath: lightpandaBinaryPath, port: lightpandaPort)
+        self.hardened = hardened
+        self.tier0 = Tier0Engine(vault: vault, hardened: hardened)
+        self.lightpanda = LightpandaEngine(vault: vault, binaryPath: lightpandaBinaryPath, port: lightpandaPort, hardened: hardened)
         self.webkit = webkit
         self.prewarmEngine = PrewarmEngine()
     }
@@ -37,17 +40,19 @@ public actor BrowserCoordinator {
         dbPath: String = SessionVault.defaultDBPath(),
         ramBudgetMB: UInt64 = SlimConstants.defaultRAMBudgetMB,
         lightpandaBinaryPath: String? = nil,
-        lightpandaPort: UInt16 = SlimConstants.defaultLightpandaPort
+        lightpandaPort: UInt16 = SlimConstants.defaultLightpandaPort,
+        hardened: HardenedConfig = .disabled
     ) async throws -> BrowserCoordinator {
         let vault = try SessionVault(dbPath: dbPath)
         let monitor = MemoryMonitor(ramBudgetMB: ramBudgetMB)
-        let webkit = await MainActor.run { WebKitEngine(vault: vault) }
+        let webkit = await MainActor.run { WebKitEngine(vault: vault, hardened: hardened) }
         let coordinator = BrowserCoordinator(
             vault: vault,
             memoryMonitor: monitor,
             webkit: webkit,
             lightpandaBinaryPath: lightpandaBinaryPath,
-            lightpandaPort: lightpandaPort
+            lightpandaPort: lightpandaPort,
+            hardened: hardened
         )
         await coordinator.start()
         return coordinator
@@ -85,7 +90,8 @@ public actor BrowserCoordinator {
         }
 
         // Auto-prewarm persisted routes in the background on E-cores (.utility QoS)
-        let savedRoutes = await prewarmEngine.getPersistedRoutes()
+        let rawSavedRoutes = await prewarmEngine.getPersistedRoutes()
+        let savedRoutes = hardened.enabled ? rawSavedRoutes.filter { hardened.isURLAllowed($0) } : rawSavedRoutes
         if !savedRoutes.isEmpty {
             Task(priority: .utility) { [weak self] in
                 _ = await self?.prewarm(PrewarmRequest(urls: savedRoutes, prefetchTier0: true, persist: false))
@@ -98,6 +104,9 @@ public actor BrowserCoordinator {
 
     public func open(_ req: OpenRequest) async throws -> OpenResponse {
         let normalizedURL = Self.normalizeURL(req.url)
+        if hardened.enabled && !hardened.isURLAllowed(normalizedURL) {
+            throw SlimError.invalidURL("Blocked by --bfc-hardened allowlist: \(normalizedURL)")
+        }
         guard URL(string: normalizedURL)?.scheme != nil else {
             throw SlimError.invalidURL(req.url)
         }

@@ -8,15 +8,36 @@ struct DaemonClient {
     let socketPath: String
     let host: String
     let port: UInt16
+    let bearerToken: String?
 
     init(
         socketPath: String = ProcessInfo.processInfo.environment["SLIM_SOCKET_PATH"] ?? SlimConstants.defaultSocketPath,
         host: String = "127.0.0.1",
-        port: UInt16 = UInt16(ProcessInfo.processInfo.environment["SLIM_HTTP_PORT"] ?? "") ?? SlimConstants.defaultHTTPPort
+        port: UInt16 = UInt16(ProcessInfo.processInfo.environment["SLIM_HTTP_PORT"] ?? "") ?? SlimConstants.defaultHTTPPort,
+        bearerToken: String? = DaemonClient.resolveBearerToken()
     ) {
         self.socketPath = socketPath
         self.host = host
         self.port = port
+        self.bearerToken = bearerToken
+    }
+
+    private static func resolveBearerToken() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        if let token = env["SLIM_BFC_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty {
+            return token
+        }
+        if env["SLIM_BFC_HARDENED"] == "1" {
+            let tokenPath = HardenedConfig.defaultTokenPath
+            if let contents = try? String(contentsOfFile: tokenPath, encoding: .utf8) {
+                let trimmed = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
     }
 
     static var jsonEncoder: JSONEncoder {
@@ -61,6 +82,9 @@ struct DaemonClient {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: daemonPath)
+        if ProcessInfo.processInfo.environment["SLIM_BFC_HARDENED"] == "1" {
+            proc.arguments = ["--bfc-hardened"]
+        }
         proc.standardInput = FileHandle.nullDevice
         let logPath = "/tmp/slimd.log"
         if !FileManager.default.fileExists(atPath: logPath) {
@@ -142,6 +166,9 @@ struct DaemonClient {
 
         let bodyData = body ?? Data()
         var header = "\(method) \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        if let token = bearerToken, !token.isEmpty {
+            header += "Authorization: Bearer \(token)\r\n"
+        }
         if !bodyData.isEmpty {
             header += "Content-Type: application/json\r\nContent-Length: \(bodyData.count)\r\n"
         }

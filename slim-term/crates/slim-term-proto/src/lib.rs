@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub fn default_socket_path() -> String {
-    if let Ok(sock) = std::env::var("SLIM_TERM_SOCK") {
-        let trimmed = sock.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    for var in ["SLIM_TERM_SOCKET", "SLIM_TERM_SOCK"] {
+        if let Ok(sock) = std::env::var(var) {
+            let trimmed = sock.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -55,6 +57,7 @@ pub enum DaemonRequest {
         #[serde(default)]
         rows: Option<u16>,
     },
+    TmuxSend(TmuxSendParams),
     SessionsList,
     SetSessionPolicy(SessionPolicyParams),
     GetSessionPolicy { session_id: String },
@@ -293,7 +296,7 @@ pub enum StreamEvent {
     },
     Exit {
         job_id: String,
-        exit_code: Option<i32>,
+        code: Option<i32>,
         duration_us: u64,
     },
 }
@@ -310,10 +313,19 @@ pub struct JobSummary {
     pub pid: i32,
     pub cwd: String,
     pub status: String,
+    pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for_prompt: Option<String>,
     pub started_at: u64,
     pub is_pty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmuxSendParams {
+    pub target: String,
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub enter: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,3 +470,89 @@ fn default_30000() -> u64 { 30_000 }
 fn default_true() -> bool { true }
 fn default_session() -> String { "default".to_string() }
 fn default_mode() -> String { "auto".to_string() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn default_socket_path_prefers_slim_term_socket_over_sock() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let orig_socket = std::env::var("SLIM_TERM_SOCKET").ok();
+        let orig_sock = std::env::var("SLIM_TERM_SOCK").ok();
+
+        unsafe {
+            std::env::set_var("SLIM_TERM_SOCKET", "/tmp/preferred.sock");
+            std::env::set_var("SLIM_TERM_SOCK", "/tmp/fallback.sock");
+        }
+        assert_eq!(default_socket_path(), "/tmp/preferred.sock");
+
+        unsafe {
+            std::env::remove_var("SLIM_TERM_SOCKET");
+        }
+        assert_eq!(default_socket_path(), "/tmp/fallback.sock");
+
+        unsafe {
+            std::env::remove_var("SLIM_TERM_SOCK");
+        }
+        let home_default = default_socket_path();
+        assert!(
+            home_default.ends_with("/.local/state/slim-term/daemon.sock")
+                || home_default.starts_with("/tmp/slim-term-"),
+            "unexpected default socket path: {home_default}"
+        );
+
+        unsafe {
+            match orig_socket {
+                Some(v) => std::env::set_var("SLIM_TERM_SOCKET", v),
+                None => std::env::remove_var("SLIM_TERM_SOCKET"),
+            }
+            match orig_sock {
+                Some(v) => std::env::set_var("SLIM_TERM_SOCK", v),
+                None => std::env::remove_var("SLIM_TERM_SOCK"),
+            }
+        }
+    }
+
+    #[test]
+    fn stream_event_exit_serializes_code_and_duration_us() {
+        let ev = StreamEvent::Exit {
+            job_id: "j7".to_string(),
+            code: Some(0),
+            duration_us: 1234,
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["event"], "exit");
+        assert_eq!(v["job_id"], "j7");
+        assert_eq!(v["code"], 0);
+        assert_eq!(v["duration_us"], 1234);
+    }
+
+    #[test]
+    fn tmux_send_params_defaults_enter_true() {
+        let req: DaemonRequest = serde_json::from_str(
+            r#"{"method":"tmux_send","params":{"target":"dev:0.0","text":"echo hi"}}"#,
+        )
+        .unwrap();
+        match req {
+            DaemonRequest::TmuxSend(p) => {
+                assert_eq!(p.target, "dev:0.0");
+                assert_eq!(p.text, "echo hi");
+                assert!(p.enter);
+            }
+            other => panic!("expected TmuxSend, got {other:?}"),
+        }
+
+        let req_no_enter: DaemonRequest = serde_json::from_str(
+            r#"{"method":"tmux_send","params":{"target":"dev:0.0","text":"ls","enter":false}}"#,
+        )
+        .unwrap();
+        match req_no_enter {
+            DaemonRequest::TmuxSend(p) => assert!(!p.enter),
+            other => panic!("expected TmuxSend, got {other:?}"),
+        }
+    }
+}

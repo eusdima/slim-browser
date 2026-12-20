@@ -7,12 +7,13 @@ pub mod worktree;
 mod tests {
     use super::mcp::handle_jsonrpc;
     use super::repo::{
-        fast_status, find_git_root, parse_index, read_commit_log, read_head, run_git,
+        fast_status, find_git_root, parse_index, read_commit_log, read_head, run_git, verify_diff,
     };
     use super::shadow::{
         add_peer, apply_peer, create_shadow_snapshot, diff_peer, list_peers, remove_peer,
         restore_snapshot, serve_listener, sync_pull, sync_push,
     };
+    use super::worktree::spawn_worktree;
     use serde_json::json;
     use std::fs;
     use std::net::TcpListener;
@@ -275,7 +276,7 @@ mod tests {
         }))
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
 
         let head_resp = handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -290,5 +291,116 @@ mod tests {
         assert_eq!(head_resp["result"]["isError"], false);
         let text = head_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"branch\": \"main\""));
+    }
+
+    #[test]
+    fn test_worktree_no_push_disables_remote_push() {
+        let repo = TempRepo::new("wt_nopush");
+        repo.write("hello.txt", "hello world\n");
+        repo.commit_all("initial commit");
+
+        // Create a bare remote repo and add it as `origin`
+        let bare_dir = repo.path().with_extension("bare.git");
+        fs::create_dir_all(&bare_dir).unwrap();
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _bare_guard = DirGuard(bare_dir.clone());
+        run_git(&bare_dir, &["init", "--bare"]).unwrap();
+        run_git(
+            repo.path(),
+            &["remote", "add", "origin", bare_dir.to_str().unwrap()],
+        )
+        .unwrap();
+
+        // Spawn a `--no-push` APFS CoW worktree
+        let wt = spawn_worktree(repo.path(), "worker-nopush", false, true).unwrap();
+        assert!(wt.no_push);
+        let wt_path = PathBuf::from(&wt.path);
+
+        // Worktree `.git/config` must be a regular file copy, NOT a symlink
+        let wt_cfg_meta = fs::symlink_metadata(wt_path.join(".git").join("config")).unwrap();
+        assert!(
+            !wt_cfg_meta.file_type().is_symlink(),
+            "expected copied .git/config in --no-push worktree, found symlink"
+        );
+
+        // Pushing from the worktree must fail immediately referencing `DISABLED`
+        let push_err = run_git(&wt_path, &["push", "origin", "HEAD:refs/heads/main"])
+            .expect_err("expected git push to fail in --no-push worktree");
+        assert!(
+            push_err.contains("DISABLED"),
+            "expected push error to mention DISABLED, got: {push_err}"
+        );
+
+        // Main repo's `remote.origin.pushurl` must remain untouched!
+        let main_pushurl = run_git(repo.path(), &["config", "--local", "--get", "remote.origin.pushurl"]);
+        assert!(
+            main_pushurl.is_err(),
+            "main repo remote.origin.pushurl should not be modified, got: {main_pushurl:?}"
+        );
+        let main_cfg = fs::read_to_string(repo.path().join(".git").join("config")).unwrap();
+        assert!(!main_cfg.contains("DISABLED"));
+    }
+
+    #[test]
+    fn test_verify_diff_fails_closed_on_error_and_forbidden_rename() {
+        let repo = TempRepo::new("verify_diff");
+        let content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+        repo.write("old.txt", content);
+        repo.commit_all("base commit");
+        let base_sha = read_head(repo.path()).unwrap().sha;
+
+        // Remove old.txt and add new.txt with identical content (would trigger rename detection without --no-renames)
+        fs::remove_file(repo.path().join("old.txt")).unwrap();
+        repo.write("new.txt", content);
+        repo.commit_all("replace old with new");
+        let cand_sha = read_head(repo.path()).unwrap().sha;
+
+        // 1. Normal verify_diff passes with `--no-renames`, reporting D old.txt + A new.txt
+        let report = verify_diff(repo.path(), &base_sha, &cand_sha, &[]).unwrap();
+        assert!(report.ok);
+        assert!(report.forbidden_renames_detected.is_empty());
+        assert_eq!(report.entries.len(), 2);
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.status == "D" && e.path == "old.txt"),
+            "expected D old.txt in {:?}",
+            report.entries
+        );
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.status == "A" && e.path == "new.txt"),
+            "expected A new.txt in {:?}",
+            report.entries
+        );
+
+        // 2. Forbidden rename ("old.txt", "new.txt") must fail closed!
+        let forbidden_err = verify_diff(
+            repo.path(),
+            &base_sha,
+            &cand_sha,
+            &[("old.txt".to_string(), "new.txt".to_string())],
+        )
+        .expect_err("expected forbidden rename to fail closed");
+        assert!(
+            forbidden_err.contains("old.txt") && forbidden_err.contains("new.txt"),
+            "unexpected forbidden rename error: {forbidden_err}"
+        );
+
+        // 3. Invalid ref must fail closed!
+        let bad_ref_err = verify_diff(repo.path(), &base_sha, "refs/does-not-exist-99999", &[])
+            .expect_err("expected invalid ref to fail closed");
+        assert!(
+            bad_ref_err.contains("failed"),
+            "unexpected invalid ref error: {bad_ref_err}"
+        );
     }
 }

@@ -3,7 +3,7 @@ use slim_term_proto::{
     CtxBundleParams, DaemonRequest, DaemonResponse, ExecBatchParams, ExecRunParams,
     FileLeaseParams, FsBuiltinParams, FsFindParams, FsGrepParams, FsSymbolsParams,
     IndexWorkspaceParams, ProcCtlParams, ProcSubscribeParams, ProcWaitParams, SessionPolicyParams,
-    default_socket_path,
+    TmuxSendParams, default_socket_path,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -66,7 +66,7 @@ fn print_usage() {
            resize <job_id> <cols> <rows>\n\
            subscribe <job_id> [--cursor N]\n\
            jobs\n\
-           tmux list|attach <target> [--label L] [--cols N] [--rows N]\n\
+           tmux list|attach <target> [--label L] [--cols N] [--rows N]|send <target> <text> [--no-enter]\n\
            policy set <session> [--read r1,r2] [--write w1,w2] [--deny c1,c2] [--context p1,p2] [--qos high|normal|background]\n\
            policy get <session>\n\
            lease acquire|release|check|list <session> [paths...]\n\
@@ -781,8 +781,36 @@ fn cmd_tmux(args: &[String]) {
                 rows,
             });
         }
+        Some("send") => {
+            let mut target = None;
+            let mut text_parts = Vec::new();
+            let mut enter = true;
+            for arg in &args[1..] {
+                if arg == "--no-enter" {
+                    enter = false;
+                } else if target.is_none() {
+                    target = Some(arg.clone());
+                } else {
+                    text_parts.push(arg.as_str());
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("usage: slim-term tmux send <target> <text> [--no-enter]");
+                std::process::exit(2);
+            };
+            if text_parts.is_empty() {
+                eprintln!("usage: slim-term tmux send <target> <text> [--no-enter]");
+                std::process::exit(2);
+            }
+            let text = text_parts.join(" ");
+            send_and_print(&DaemonRequest::TmuxSend(TmuxSendParams {
+                target,
+                text,
+                enter,
+            }));
+        }
         _ => {
-            eprintln!("usage: slim-term tmux list|attach <target> [--label L] [--cols N] [--rows N]");
+            eprintln!("usage: slim-term tmux list|attach <target> [--label L] [--cols N] [--rows N]|send <target> <text> [--no-enter]");
             std::process::exit(2);
         }
     }
@@ -1006,6 +1034,9 @@ fn handle_mcp_tool_call(id: Value, params: &Value) -> Value {
             .map_err(|e| e.to_string()),
         "jobs_list" => Ok(DaemonRequest::JobsList),
         "tmux_list" => Ok(DaemonRequest::TmuxList),
+        "tmux_send" => serde_json::from_value(arguments)
+            .map(DaemonRequest::TmuxSend)
+            .map_err(|e| e.to_string()),
         "session_policy" => match arguments.get("action").and_then(Value::as_str) {
             Some("set") => serde_json::from_value::<SessionPolicyParams>(arguments)
                 .map(DaemonRequest::SetSessionPolicy)
@@ -1225,6 +1256,19 @@ fn mcp_tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "tmux_send",
+            "description": "Send literal text (and optional Enter) to a tmux pane target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "text": { "type": "string" },
+                    "enter": { "type": "boolean", "default": true }
+                },
+                "required": ["target", "text"]
             }
         },
         {

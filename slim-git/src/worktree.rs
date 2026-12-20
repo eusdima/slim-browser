@@ -1,4 +1,4 @@
-use crate::repo::{fast_status, git_diff, read_head, resolve_git_dir};
+use crate::repo::{fast_status, git_diff, read_head, resolve_git_dir, run_git};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
@@ -21,6 +21,7 @@ pub struct WorktreeInfo {
     pub path: String,
     pub base_sha: String,
     pub with_cache: bool,
+    pub no_push: bool,
     pub from_pool: bool,
     pub duration_us: u64,
     pub dirty_files: usize,
@@ -52,7 +53,18 @@ struct WtMeta {
     name: String,
     base_sha: String,
     with_cache: bool,
+    #[serde(default)]
+    no_push: bool,
     created_at: u64,
+}
+
+fn slot_prefix(with_cache: bool, no_push: bool) -> &'static str {
+    match (with_cache, no_push) {
+        (true, true) => "slot-cp-",
+        (true, false) => "slot-c-",
+        (false, true) => "slot-np-",
+        (false, false) => "slot-n-",
+    }
 }
 
 fn wt_root_dir(root: &Path) -> Result<PathBuf, String> {
@@ -106,7 +118,12 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-fn build_cow_worktree(root: &Path, dst: &Path, with_cache: bool) -> Result<String, String> {
+fn build_cow_worktree(
+    root: &Path,
+    dst: &Path,
+    with_cache: bool,
+    no_push: bool,
+) -> Result<String, String> {
     let git_dir = resolve_git_dir(root)?;
     let head = read_head(root)?;
     fs::create_dir_all(dst).map_err(|e| format!("create_dir {}: {e}", dst.display()))?;
@@ -129,12 +146,22 @@ fn build_cow_worktree(root: &Path, dst: &Path, with_cache: bool) -> Result<Strin
     // 2. Build an isolated lightweight `.git/` sharing objects/refs via symlinks + CoW index
     let wt_git = dst.join(".git");
     fs::create_dir_all(&wt_git).map_err(|e| e.to_string())?;
-    for shared in ["objects", "refs", "packed-refs", "config", "info"] {
+    for shared in ["objects", "refs", "packed-refs", "info"] {
         let src = git_dir.join(shared);
         if src.exists() {
             let _ = symlink(&src, wt_git.join(shared));
         }
     }
+    let cfg_src = git_dir.join("config");
+    if no_push {
+        if cfg_src.exists() {
+            fs::copy(&cfg_src, wt_git.join("config"))
+                .map_err(|e| format!("copy .git/config: {e}"))?;
+        }
+    } else if cfg_src.exists() {
+        let _ = symlink(&cfg_src, wt_git.join("config"));
+    }
+
     let idx_src = git_dir.join("index");
     if idx_src.exists() {
         cow_clone(&idx_src, &wt_git.join("index"))?;
@@ -146,16 +173,43 @@ fn build_cow_worktree(root: &Path, dst: &Path, with_cache: bool) -> Result<Strin
     };
     fs::write(wt_git.join("HEAD"), head_content).map_err(|e| e.to_string())?;
 
+    if no_push {
+        let remotes_out = run_git(dst, &["remote"])?;
+        let remotes: Vec<&str> = remotes_out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if remotes.is_empty() {
+            run_git(
+                dst,
+                &["config", "--local", "remote.origin.pushurl", "DISABLED"],
+            )?;
+        } else {
+            for r in remotes {
+                let key = format!("remote.{r}.pushurl");
+                run_git(dst, &["config", "--local", &key, "DISABLED"])?;
+            }
+        }
+    }
+
     Ok(head.sha)
 }
 
 /// Pre-warm `count` APFS CoW worktrees in `.git/slim-wt/_pool/` (~0 extra disk bytes).
-pub fn warm_pool(root: &Path, count: usize, with_cache: bool) -> Result<usize, String> {
+pub fn warm_pool(
+    root: &Path,
+    count: usize,
+    with_cache: bool,
+    no_push: bool,
+) -> Result<usize, String> {
     let pdir = pool_dir(root)?;
     fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
+    let prefix = slot_prefix(with_cache, no_push);
     let existing = fs::read_dir(&pdir)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .count();
     let mut created = 0;
     let now = SystemTime::now()
@@ -163,15 +217,20 @@ pub fn warm_pool(root: &Path, count: usize, with_cache: bool) -> Result<usize, S
         .unwrap_or_default()
         .as_nanos();
     for i in existing..count {
-        let slot = pdir.join(format!("slot-{}-{now}-{i}", if with_cache { "c" } else { "n" }));
-        build_cow_worktree(root, &slot, with_cache)?;
+        let slot = pdir.join(format!("{prefix}{now}-{i}"));
+        build_cow_worktree(root, &slot, with_cache, no_push)?;
         created += 1;
     }
     Ok(created)
 }
 
 /// Spawn an isolated APFS Copy-on-Write worktree in <1ms (from pool) or ~1-5ms (direct clonefile).
-pub fn spawn_worktree(root: &Path, name: &str, with_cache: bool) -> Result<WorktreeInfo, String> {
+pub fn spawn_worktree(
+    root: &Path,
+    name: &str,
+    with_cache: bool,
+    no_push: bool,
+) -> Result<WorktreeInfo, String> {
     let start = Instant::now();
     if name.is_empty() || name.starts_with('_') || name.contains('/') || name.contains("..") {
         return Err(format!("invalid worktree name: {name}"));
@@ -186,7 +245,7 @@ pub fn spawn_worktree(root: &Path, name: &str, with_cache: bool) -> Result<Workt
 
     let head = read_head(root)?;
     let mut from_pool = false;
-    let prefix = if with_cache { "slot-c-" } else { "slot-n-" };
+    let prefix = slot_prefix(with_cache, no_push);
 
     // Fast path: pop a pre-warmed APFS CoW slot via atomic rename (~30-80 µs!)
     if let Ok(pdir) = pool_dir(root)
@@ -211,13 +270,14 @@ pub fn spawn_worktree(root: &Path, name: &str, with_cache: bool) -> Result<Workt
     let base_sha = if from_pool {
         head.sha
     } else {
-        build_cow_worktree(root, &dst, with_cache)?
+        build_cow_worktree(root, &dst, with_cache, no_push)?
     };
 
     let meta = WtMeta {
         name: name.to_string(),
         base_sha: base_sha.clone(),
         with_cache,
+        no_push,
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -233,6 +293,7 @@ pub fn spawn_worktree(root: &Path, name: &str, with_cache: bool) -> Result<Workt
         path: dst.to_string_lossy().into_owned(),
         base_sha,
         with_cache,
+        no_push,
         from_pool,
         duration_us,
         dirty_files: 0,
@@ -265,6 +326,7 @@ pub fn list_worktrees(root: &Path) -> Result<Vec<WorktreeInfo>, String> {
             path: path.to_string_lossy().into_owned(),
             base_sha: meta.as_ref().map(|m| m.base_sha.clone()).unwrap_or_default(),
             with_cache: meta.as_ref().map(|m| m.with_cache).unwrap_or(false),
+            no_push: meta.as_ref().map(|m| m.no_push).unwrap_or(false),
             from_pool: false,
             duration_us: st.map(|s| s.duration_us).unwrap_or(0),
             dirty_files: dirty,

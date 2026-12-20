@@ -1,4 +1,6 @@
-use crate::repo::{fast_status, find_git_root, git_diff, read_commit_log, read_head, run_git};
+use crate::repo::{
+    fast_status, find_git_root, git_diff, read_commit_log, read_head, run_git, verify_diff,
+};
 use crate::shadow::{
     add_peer, apply_peer, create_shadow_snapshot, diff_peer, list_peers, restore_snapshot,
     sync_pull, sync_push,
@@ -243,7 +245,26 @@ fn tool_definitions() -> Value {
                     },
                     "name": { "type": "string", "description": "Worktree name (for spawn/diff/merge/rm)" },
                     "with_cache": { "type": "boolean", "description": "Include .build/target/node_modules via 0-byte APFS clonefile" },
+                    "no_push": { "type": "boolean", "description": "Copy .git/config and set remote.<name>.pushurl=DISABLED so git push fails in the worktree" },
                     "count": { "type": "integer", "description": "Pool size for warm action (default: 3)" }
+                }
+            }
+        },
+        {
+            "name": "git_verify_diff",
+            "description": "Fail-closed diff verification using git diff --no-renames --raw -z; rejects rename/copy statuses and forbidden delete+add rename pairs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["base", "candidate"],
+                "properties": {
+                    "repo": { "type": "string", "description": "Path to git repository (defaults to cwd)" },
+                    "base": { "type": "string", "description": "Base git ref or commit SHA" },
+                    "candidate": { "type": "string", "description": "Candidate git ref or commit SHA" },
+                    "forbidden_renames": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of 'old_path:new_path' pairs forbidden from appearing as D old_path + A new_path"
+                    }
                 }
             }
         }
@@ -346,15 +367,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("list");
             let with_cache = args.get("with_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+            let no_push = args.get("no_push").and_then(|v| v.as_bool()).unwrap_or(false);
             match action {
                 "spawn" => {
                     let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
-                    serde_json::to_value(spawn_worktree(&root, name, with_cache)?).map_err(|e| e.to_string())
+                    serde_json::to_value(spawn_worktree(&root, name, with_cache, no_push)?)
+                        .map_err(|e| e.to_string())
                 }
                 "warm" => {
                     let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                    let n = warm_pool(&root, count, with_cache)?;
-                    Ok(json!({ "warmed": n, "with_cache": with_cache }))
+                    let n = warm_pool(&root, count, with_cache, no_push)?;
+                    Ok(json!({ "warmed": n, "with_cache": with_cache, "no_push": no_push }))
                 }
                 "list" => serde_json::to_value(list_worktrees(&root)?).map_err(|e| e.to_string()),
                 "conflicts" => serde_json::to_value(detect_conflicts(&root)?).map_err(|e| e.to_string()),
@@ -374,6 +397,47 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 "gc" => Ok(json!({ "removed": gc_worktrees(&root)? })),
                 _ => Err(format!("unknown git_worktree action: {action}")),
             }
+        }
+        "git_verify_diff" => {
+            let root = resolve_repo_arg(args)?;
+            let base = args
+                .get("base")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'base'".to_string())?;
+            let candidate = args
+                .get("candidate")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument 'candidate'".to_string())?;
+            let mut forbidden: Vec<(String, String)> = Vec::new();
+            if let Some(arr) = args.get("forbidden_renames").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(spec) = item.as_str() {
+                        let (old_p, new_p) = spec.split_once(':').ok_or_else(|| {
+                            format!("invalid forbidden_renames entry '{spec}': expected 'old:new'")
+                        })?;
+                        if old_p.is_empty() || new_p.is_empty() {
+                            return Err(format!(
+                                "invalid forbidden_renames entry '{spec}': empty path"
+                            ));
+                        }
+                        forbidden.push((old_p.to_string(), new_p.to_string()));
+                    } else if let Some(pair) = item.as_array()
+                        && pair.len() == 2
+                        && let (Some(old_p), Some(new_p)) = (pair[0].as_str(), pair[1].as_str())
+                    {
+                        if old_p.is_empty() || new_p.is_empty() {
+                            return Err("invalid forbidden_renames pair: empty path".to_string());
+                        }
+                        forbidden.push((old_p.to_string(), new_p.to_string()));
+                    } else {
+                        return Err(format!(
+                            "invalid forbidden_renames entry: {item} (expected 'old:new')"
+                        ));
+                    }
+                }
+            }
+            let report = verify_diff(&root, base, candidate, &forbidden)?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         _ => Err(format!("unknown tool: {name}")),
     }

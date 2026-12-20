@@ -359,8 +359,9 @@ final class SlimDaemonDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                 let ramBudget = UInt64(ProcessInfo.processInfo.environment["SLIM_RAM_BUDGET_MB"] ?? "") ?? SlimConstants.defaultRAMBudgetMB
                 let port = UInt16(ProcessInfo.processInfo.environment["SLIM_HTTP_PORT"] ?? "") ?? SlimConstants.defaultHTTPPort
                 let socketPath = ProcessInfo.processInfo.environment["SLIM_SOCKET_PATH"] ?? SlimConstants.defaultSocketPath
+                let hardened = HardenedConfig.fromEnvironment()
 
-                let coord = try await BrowserCoordinator.create(ramBudgetMB: ramBudget)
+                let coord = try await BrowserCoordinator.create(ramBudgetMB: ramBudget, hardened: hardened)
                 self.coordinator = coord
 
                 await coord.setStateChangeHandler { [weak self] in
@@ -373,14 +374,18 @@ final class SlimDaemonDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                     }
                 }
 
-                let srv = ControlServer(coordinator: coord, socketPath: socketPath, httpPort: port)
+                let srv = ControlServer(coordinator: coord, socketPath: socketPath, httpPort: port, hardened: hardened)
                 try srv.start()
                 self.server = srv
 
                 self.setupStatusBar(coordinator: coord)
                 self.updateStatusBadge()
 
-                fputs("[slimd] Ready (pid=\(getpid()), unix=\(socketPath), http=127.0.0.1:\(port))\n", stderr)
+                if hardened.enabled {
+                    fputs("[slimd] Ready (pid=\(getpid()), unix=\(socketPath), mode=bfc-hardened, allow=\(hardened.allowedHost):\(hardened.allowedPort))\n", stderr)
+                } else {
+                    fputs("[slimd] Ready (pid=\(getpid()), unix=\(socketPath), http=127.0.0.1:\(port))\n", stderr)
+                }
             } catch {
                 fputs("[slimd] Fatal startup error: \(error.localizedDescription)\n", stderr)
                 NSApp.terminate(nil)

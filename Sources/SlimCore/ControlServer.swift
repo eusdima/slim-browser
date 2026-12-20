@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 
@@ -7,10 +8,16 @@ public final class ControlServer: @unchecked Sendable {
     private let coordinator: BrowserCoordinator
     private let socketPath: String
     private let httpPort: UInt16
+    private let hardened: HardenedConfig
     private let queue = DispatchQueue(label: "com.slim.controlserver", qos: .userInitiated)
+    private let acceptQueue = DispatchQueue(label: "com.slim.controlserver.accept", qos: .userInitiated)
+    private let clientQueue = DispatchQueue(label: "com.slim.controlserver.client", qos: .userInitiated, attributes: .concurrent)
 
     private var unixListener: NWListener?
     private var tcpListener: NWListener?
+    private let fdLock = NSLock()
+    private var hardenedListenFD: Int32 = -1
+    private var isStopped = false
 
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -18,11 +25,13 @@ public final class ControlServer: @unchecked Sendable {
     public init(
         coordinator: BrowserCoordinator,
         socketPath: String = SlimConstants.defaultSocketPath,
-        httpPort: UInt16 = SlimConstants.defaultHTTPPort
+        httpPort: UInt16 = SlimConstants.defaultHTTPPort,
+        hardened: HardenedConfig = .disabled
     ) {
         self.coordinator = coordinator
         self.socketPath = socketPath
         self.httpPort = httpPort
+        self.hardened = hardened
 
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -34,6 +43,11 @@ public final class ControlServer: @unchecked Sendable {
     }
 
     public func start() throws {
+        if hardened.enabled {
+            try startHardenedUnixListener()
+            return
+        }
+
         // 1. Unix domain socket listener
         unlink(socketPath)
         let unixParams = NWParameters.tcp
@@ -63,11 +77,177 @@ public final class ControlServer: @unchecked Sendable {
     }
 
     public func stop() {
+        fdLock.lock()
+        isStopped = true
+        let listenFD = hardenedListenFD
+        hardenedListenFD = -1
+        fdLock.unlock()
+
+        if listenFD >= 0 {
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+        }
+
         unixListener?.cancel()
         tcpListener?.cancel()
         unixListener = nil
         tcpListener = nil
         unlink(socketPath)
+    }
+
+    // MARK: - Hardened POSIX AF_UNIX Listener (0660 + LOCAL_PEERCRED + No TCP)
+
+    private func startHardenedUnixListener() throws {
+        let parentDir = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        unlink(socketPath)
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listenFD >= 0 else {
+            throw SlimError.protocolError("Failed to create AF_UNIX socket (errno=\(errno))")
+        }
+
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(listenFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count < maxLen else {
+            Darwin.close(listenFD)
+            throw SlimError.protocolError("Unix socket path too long: \(socketPath)")
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for (i, b) in pathBytes.enumerated() {
+                rawBuf[i] = b
+            }
+            rawBuf[pathBytes.count] = 0
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(listenFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            let err = errno
+            Darwin.close(listenFD)
+            throw SlimError.protocolError("Failed to bind AF_UNIX socket at \(socketPath) (errno=\(err))")
+        }
+
+        guard Darwin.chmod(socketPath, mode_t(0o660)) == 0 else {
+            let err = errno
+            Darwin.close(listenFD)
+            unlink(socketPath)
+            throw SlimError.protocolError("Failed to chmod 0660 on \(socketPath) (errno=\(err))")
+        }
+
+        guard Darwin.listen(listenFD, 64) == 0 else {
+            let err = errno
+            Darwin.close(listenFD)
+            unlink(socketPath)
+            throw SlimError.protocolError("Failed to listen on AF_UNIX socket (errno=\(err))")
+        }
+
+        fdLock.lock()
+        isStopped = false
+        hardenedListenFD = listenFD
+        fdLock.unlock()
+
+        acceptQueue.async { [weak self] in
+            self?.runHardenedAcceptLoop(listenFD: listenFD)
+        }
+    }
+
+    private func runHardenedAcceptLoop(listenFD: Int32) {
+        let expectedUID = geteuid()
+        while true {
+            var peerAddr = sockaddr_un()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFD = withUnsafeMutablePointer(to: &peerAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listenFD, sockPtr, &peerLen)
+                }
+            }
+
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                fdLock.lock()
+                let stopped = isStopped
+                fdLock.unlock()
+                if stopped { break }
+                if errno == EBADF || errno == EINVAL { break }
+                continue
+            }
+
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            // Verify peer UID via macOS LOCAL_PEERCRED
+            var cred = xucred()
+            var credLen = socklen_t(MemoryLayout<xucred>.size)
+            let credRes = Darwin.getsockopt(clientFD, SOL_LOCAL, LOCAL_PEERCRED, &cred, &credLen)
+            guard credRes == 0, cred.cr_uid == expectedUID else {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            var tv = timeval(tv_sec: 30, tv_usec: 0)
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            clientQueue.async { [weak self] in
+                self?.handleHardenedClient(fd: clientFD)
+            }
+        }
+    }
+
+    private func handleHardenedClient(fd: Int32) {
+        var acc = Data()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        let maxRequestBytes = 16 * 1024 * 1024
+
+        while acc.count < maxRequestBytes {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                acc.append(buf, count: n)
+                if let parsed = Self.parseHTTPRequest(from: acc) {
+                    Task { [weak self] in
+                        guard let self else {
+                            Darwin.close(fd)
+                            return
+                        }
+                        let responseData = await self.dispatch(parsed)
+                        Self.sendAllAndClose(fd: fd, data: responseData)
+                    }
+                    return
+                }
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+        Darwin.close(fd)
+    }
+
+    private static func sendAllAndClose(fd: Int32, data: Data) {
+        defer { Darwin.close(fd) }
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                sent += n
+            }
+        }
     }
 
     // MARK: - Connection & HTTP/1.1 Framing
@@ -172,6 +352,10 @@ public final class ControlServer: @unchecked Sendable {
     // MARK: - Route Dispatcher
 
     private func dispatch(_ req: HTTPRequest) async -> Data {
+        if hardened.enabled && !hardened.matchesBearerToken(req.headers["authorization"]) {
+            return errorResponse(status: 401, message: "Unauthorized: missing or invalid Bearer token")
+        }
+
         do {
             switch (req.method, req.path) {
             case ("GET", "/v1/health"):
@@ -392,6 +576,7 @@ public final class ControlServer: @unchecked Sendable {
         switch status {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
         case 404: reason = "Not Found"
         case 408: reason = "Request Timeout"
         default: reason = "Internal Server Error"

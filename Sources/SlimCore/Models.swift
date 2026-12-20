@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - Core Enums & Identifiers
@@ -763,4 +764,129 @@ public enum SlimConstants {
     public static let defaultHTTPPort: UInt16 = 9444
     public static let defaultRAMBudgetMB: UInt64 = 512
     public static let defaultLightpandaPort: UInt16 = 9229
+}
+
+// MARK: - Hardened BFC Browser Configuration
+
+public struct HardenedConfig: Sendable, Equatable {
+    public let enabled: Bool
+    public let bearerToken: String?
+    public let allowedHost: String
+    public let allowedPort: Int
+
+    public static let disabled = HardenedConfig(enabled: false, bearerToken: nil)
+
+    public static var defaultTokenPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/state/slim-browser/bfc.token")
+            .path
+    }
+
+    public init(
+        enabled: Bool,
+        bearerToken: String?,
+        allowedHost: String = "127.0.0.1",
+        allowedPort: Int = 4176
+    ) {
+        self.enabled = enabled
+        self.bearerToken = bearerToken
+        self.allowedHost = allowedHost
+        self.allowedPort = allowedPort
+    }
+
+    public static func fromEnvironment(arguments: [String] = CommandLine.arguments) -> HardenedConfig {
+        let env = ProcessInfo.processInfo.environment
+        let isEnabled = arguments.contains("--bfc-hardened") || env["SLIM_BFC_HARDENED"] == "1"
+        guard isEnabled else {
+            return .disabled
+        }
+
+        let token: String
+        if let envToken = env["SLIM_BFC_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            token = envToken
+        } else {
+            token = generateRandomHexToken(byteCount: 32)
+            saveToken(token, to: defaultTokenPath)
+        }
+
+        return HardenedConfig(
+            enabled: true,
+            bearerToken: token,
+            allowedHost: "127.0.0.1",
+            allowedPort: 4176
+        )
+    }
+
+    public func isURLAllowed(_ raw: String) -> Bool {
+        guard enabled else { return true }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed) else { return false }
+        guard let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return false
+        }
+        guard components.user == nil, components.password == nil else {
+            return false
+        }
+        guard components.host == allowedHost, components.port == allowedPort else {
+            return false
+        }
+        return true
+    }
+
+    public func matchesBearerToken(_ authorizationHeader: String?) -> Bool {
+        guard enabled else { return true }
+        guard let expected = bearerToken, !expected.isEmpty else { return false }
+        guard let header = authorizationHeader, header.hasPrefix("Bearer ") else { return false }
+        let provided = String(header.dropFirst("Bearer ".count))
+        return Self.constantTimeEquals(provided, expected)
+    }
+
+    public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        let maxLen = max(a.count, b.count)
+        var diff: UInt8 = a.count == b.count ? 0 : 1
+        for i in 0..<maxLen {
+            let x: UInt8 = i < a.count ? a[i] : 0
+            let y: UInt8 = i < b.count ? b[i] : 0
+            diff |= (x ^ y)
+        }
+        return diff == 0
+    }
+
+    private static func generateRandomHexToken(byteCount: Int) -> String {
+        var rng = SystemRandomNumberGenerator()
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        for i in 0..<byteCount {
+            bytes[i] = UInt8.random(in: 0...255, using: &rng)
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func saveToken(_ token: String, to path: String) {
+        let fileURL = URL(fileURLWithPath: path)
+        let dirURL = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: dirURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        let payload = Array((token + "\n").utf8)
+        payload.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < payload.count {
+                let n = Darwin.write(fd, base.advanced(by: written), payload.count - written)
+                if n <= 0 { break }
+                written += n
+            }
+        }
+    }
 }

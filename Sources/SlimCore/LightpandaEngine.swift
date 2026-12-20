@@ -30,6 +30,7 @@ public actor LightpandaEngine {
     private let vault: SessionVault
     private let resolvedBinaryPath: String?
     private let port: UInt16
+    private let hardened: HardenedConfig
 
     private var process: Process?
     private var cdp: LightpandaCDPClient?
@@ -62,15 +63,18 @@ public actor LightpandaEngine {
     public init(
         vault: SessionVault,
         binaryPath: String? = nil,
-        port: UInt16 = SlimConstants.defaultLightpandaPort
+        port: UInt16 = SlimConstants.defaultLightpandaPort,
+        hardened: HardenedConfig = .disabled
     ) {
         self.vault = vault
         self.port = port
-        self.resolvedBinaryPath = Self.locateBinary(override: binaryPath)
+        self.hardened = hardened
+        self.resolvedBinaryPath = hardened.enabled ? nil : Self.locateBinary(override: binaryPath)
     }
 
     public nonisolated func isAvailable() -> Bool {
-        resolvedBinaryPath != nil
+        guard !hardened.enabled else { return false }
+        return resolvedBinaryPath != nil
     }
 
     public func processPID() -> Int32? {
@@ -79,6 +83,9 @@ public actor LightpandaEngine {
     }
 
     public func ensureRunning() async throws {
+        if hardened.enabled {
+            throw SlimError.engineUnavailable("Lightpanda CDP disabled in --bfc-hardened mode")
+        }
         if let cdp, await cdp.isConnected {
             if process == nil || process?.isRunning == true {
                 return

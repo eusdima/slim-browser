@@ -7,7 +7,7 @@ use slim_term_index::WorkspaceManager;
 use slim_term_proto::{
     DaemonStats, ExecBatchParams, ExecBatchResult, ExecResult, ExecRunParams, FileLeaseConflict,
     FileLeaseParams, FileLeaseResult, FsBuiltinParams, JobSummary, ProcCtlParams, ProcWaitParams,
-    SessionPolicyParams, SessionSummary, StreamEvent, TmuxPane,
+    SessionPolicyParams, SessionSummary, StreamEvent, TmuxPane, TmuxSendParams,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -1299,7 +1299,7 @@ impl ExecEngine {
             if !running {
                 let _ = on_event(StreamEvent::Exit {
                     job_id: handle.job_id.clone(),
-                    exit_code,
+                    code: exit_code,
                     duration_us: handle.started_instant.elapsed().as_micros() as u64,
                 });
                 return Ok(());
@@ -1338,6 +1338,7 @@ impl ExecEngine {
                     pid: j.pid,
                     cwd: j.cwd.clone(),
                     status,
+                    exit_code: st.exit_code,
                     waiting_for_prompt,
                     started_at: j.started_at,
                     is_pty: j.is_pty,
@@ -1423,6 +1424,36 @@ impl ExecEngine {
             }
         }
         res
+    }
+
+    pub fn tmux_send(&self, params: &TmuxSendParams) -> Result<(), String> {
+        let out = std::process::Command::new("tmux")
+            .args(["send-keys", "-t", &params.target, "-l", "--", &params.text])
+            .output()
+            .map_err(|e| format!("failed to run tmux send-keys: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("tmux send-keys failed with status {}", out.status)
+            } else {
+                format!("tmux send-keys failed: {err}")
+            });
+        }
+        if params.enter {
+            let enter_out = std::process::Command::new("tmux")
+                .args(["send-keys", "-t", &params.target, "Enter"])
+                .output()
+                .map_err(|e| format!("failed to run tmux send-keys Enter: {e}"))?;
+            if !enter_out.status.success() {
+                let err = String::from_utf8_lossy(&enter_out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("tmux send-keys Enter failed with status {}", enter_out.status)
+                } else {
+                    format!("tmux send-keys Enter failed: {err}")
+                });
+            }
+        }
+        Ok(())
     }
 
     // MARK: - Parallel Batch Execution
@@ -2735,6 +2766,9 @@ mod tests {
         assert!(!entry.is_pty);
         assert!(entry.started_at > 0);
         assert!(entry.pid > 0);
+        if entry.status == "running" {
+            assert_eq!(entry.exit_code, None);
+        }
 
         let waited = engine
             .proc_wait(&ProcWaitParams {
@@ -2750,6 +2784,59 @@ mod tests {
         let jobs_after = engine.jobs_list();
         let after = jobs_after.iter().find(|j| j.job_id == job_id).unwrap();
         assert_eq!(after.status, "exited");
+        assert_eq!(after.exit_code, Some(0));
+        assert_eq!(after.waiting_for_prompt, None);
+    }
+
+    #[test]
+    fn jobs_list_detects_waiting_for_prompt_and_nonzero_exit() {
+        let engine = make_engine();
+        let started = engine.exec_run(&ExecRunParams {
+            session_id: "prompt-s1".to_string(),
+            cmd: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'Proceed? [y/N] '; sleep 0.3; exit 7".to_string(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pipe".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: Some("prompt-worker".to_string()),
+            agent_kind: Some("codex".to_string()),
+            role: Some("reviewer".to_string()),
+        });
+        let job_id = started.job_id.expect("job_id");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_prompt = false;
+        while Instant::now() < deadline {
+            let jobs = engine.jobs_list();
+            if let Some(j) = jobs.iter().find(|j| j.job_id == job_id) {
+                if j.status == "running" && j.waiting_for_prompt.is_some() {
+                    saw_prompt = true;
+                    assert_eq!(j.exit_code, None);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_prompt, "expected jobs_list to report waiting_for_prompt while running");
+
+        let _ = engine.proc_wait(&ProcWaitParams {
+            job_id: job_id.clone(),
+            until_regex: None,
+            timeout_ms: 5_000,
+            detect_prompts: false,
+        });
+        let jobs_after = engine.jobs_list();
+        let after = jobs_after.iter().find(|j| j.job_id == job_id).unwrap();
+        assert_eq!(after.status, "exited");
+        assert_eq!(after.exit_code, Some(7));
+        assert_eq!(after.waiting_for_prompt, None);
     }
 
     #[test]
@@ -2809,14 +2896,14 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_job_streams_chunks_and_exit() {
+    fn subscribe_job_streams_chunks_prompt_and_exit() {
         let engine = make_engine();
         let started = engine.exec_run(&ExecRunParams {
             session_id: "sub-s1".to_string(),
             cmd: "/bin/sh".to_string(),
             args: vec![
                 "-c".to_string(),
-                "echo line1; sleep 0.05; echo line2".to_string(),
+                "echo line1; printf 'Continue? [y/N] '; sleep 0.1; echo line2".to_string(),
             ],
             cwd: None,
             env: BTreeMap::new(),
@@ -2832,6 +2919,7 @@ mod tests {
         let job_id = started.job_id.expect("background job_id");
 
         let mut chunks = String::new();
+        let mut saw_prompt = None;
         let mut saw_exit = None;
         let mut last_cursor = 0usize;
 
@@ -2843,9 +2931,11 @@ mod tests {
                         assert!(cursor >= last_cursor);
                         last_cursor = cursor;
                     }
-                    StreamEvent::PromptDetected { .. } => {}
-                    StreamEvent::Exit { exit_code, .. } => {
-                        saw_exit = Some(exit_code);
+                    StreamEvent::PromptDetected { prompt, .. } => {
+                        saw_prompt = Some(prompt);
+                    }
+                    StreamEvent::Exit { code, .. } => {
+                        saw_exit = Some(code);
                     }
                 }
                 true
@@ -2854,7 +2944,20 @@ mod tests {
 
         assert!(chunks.contains("line1"), "chunks: {chunks:?}");
         assert!(chunks.contains("line2"), "chunks: {chunks:?}");
+        assert!(saw_prompt.is_some(), "expected prompt_detected event");
         assert_eq!(saw_exit, Some(Some(0)));
         assert!(last_cursor > 0);
+    }
+
+    #[test]
+    fn tmux_list_and_send_handle_missing_target_cleanly() {
+        let engine = make_engine();
+        let _panes = engine.tmux_list();
+        let err = engine.tmux_send(&TmuxSendParams {
+            target: "__slim_term_nonexistent_session_99999:0.0".to_string(),
+            text: "echo hi".to_string(),
+            enter: true,
+        });
+        assert!(err.is_err(), "expected tmux_send to fail on nonexistent target");
     }
 }

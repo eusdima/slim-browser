@@ -271,6 +271,17 @@ fn dispatch_request(
             let res = engine.tmux_attach(&target, label, cols, rows);
             DaemonResponse::success(dur(), &res)
         }
+        DaemonRequest::TmuxSend(p) => match engine.tmux_send(&p) {
+            Ok(()) => {
+                let res = serde_json::json!({
+                    "sent": true,
+                    "target": p.target,
+                    "enter": p.enter,
+                });
+                DaemonResponse::success(dur(), &res)
+            }
+            Err(e) => DaemonResponse::err(dur(), e),
+        },
         DaemonRequest::SessionsList => {
             let res = engine.sessions_list();
             DaemonResponse::success(dur(), &res)
@@ -515,4 +526,115 @@ fn append_bounded(buf: &mut String, chunk: &str, max_chars: usize) -> bool {
     }
     buf.push_str(chunk);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slim_term_proto::ProcSubscribeParams;
+
+    #[test]
+    fn socket_permissions_0660_peercred_and_live_ndjson_subscribe() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "slim_termd_test_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).expect("bind test socket");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660))
+            .expect("chmod 0660");
+
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "expected socket permissions 0660, got {:o}", mode);
+
+        let index = Arc::new(WorkspaceManager::new());
+        let engine = Arc::new(ExecEngine::new(Arc::clone(&index)));
+        let sock_str = sock_path.to_string_lossy().into_owned();
+
+        let srv_idx = Arc::clone(&index);
+        let srv_eng = Arc::clone(&engine);
+        let srv_sock = sock_str.clone();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                assert!(verify_peer_uid(&stream), "LOCAL_PEERCRED should accept same UID");
+                handle_client(stream, &srv_idx, &srv_eng, &srv_sock);
+            }
+        });
+
+        let mut client = UnixStream::connect(&sock_path).expect("connect to test socket");
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        // 1. Spawn a background job that emits a chunk + prompt + exits
+        let run_req = DaemonRequest::ExecRun(ExecRunParams {
+            session_id: "ndjson-s1".to_string(),
+            cmd: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo hello_stream; printf 'Confirm? [y/N] '; sleep 0.1; exit 0".to_string(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pipe".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: Some("stream-job".to_string()),
+            agent_kind: Some("shell".to_string()),
+            role: Some("tester".to_string()),
+        });
+        writeln!(client, "{}", serde_json::to_string(&run_req).unwrap()).unwrap();
+        client.flush().unwrap();
+
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).unwrap();
+        let resp: DaemonResponse = serde_json::from_str(&resp_line).unwrap();
+        assert!(resp.ok);
+        let job_id = resp.data.unwrap()["job_id"].as_str().unwrap().to_string();
+
+        // 2. Subscribe over NDJSON stream
+        let sub_req = DaemonRequest::ProcSubscribe(ProcSubscribeParams {
+            job_id: job_id.clone(),
+            cursor: Some(0),
+        });
+        writeln!(client, "{}", serde_json::to_string(&sub_req).unwrap()).unwrap();
+        client.flush().unwrap();
+
+        let mut saw_chunk = false;
+        let mut saw_prompt = false;
+        let saw_exit_code = loop {
+            resp_line.clear();
+            let n = reader.read_line(&mut resp_line).unwrap();
+            assert!(n > 0, "unexpected EOF before exit event");
+            let v: serde_json::Value = serde_json::from_str(resp_line.trim()).unwrap();
+            match v["event"].as_str() {
+                Some("chunk") => {
+                    if v["data"].as_str().unwrap_or("").contains("hello_stream") {
+                        saw_chunk = true;
+                    }
+                }
+                Some("prompt_detected") => {
+                    saw_prompt = true;
+                }
+                Some("exit") => {
+                    assert!(v["duration_us"].as_u64().is_some());
+                    break v["code"].as_i64();
+                }
+                other => panic!("unexpected stream event: {other:?}"),
+            }
+        };
+        assert!(saw_chunk, "expected chunk event with hello_stream");
+        assert!(saw_prompt, "expected prompt_detected event");
+        assert_eq!(saw_exit_code, Some(0));
+
+        drop(reader);
+        drop(client);
+        let _ = server_thread.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }

@@ -1,6 +1,31 @@
 import Compression
 import Foundation
 
+private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let hardened: HardenedConfig
+
+    init(hardened: HardenedConfig) {
+        self.hardened = hardened
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if hardened.enabled {
+            let target = request.url?.absoluteString ?? ""
+            if !hardened.isURLAllowed(target) {
+                completionHandler(nil)
+                return
+            }
+        }
+        completionHandler(request)
+    }
+}
+
 public actor Tier0Engine {
     private struct TabState {
         var profile: String
@@ -22,6 +47,8 @@ public actor Tier0Engine {
     }
 
     private let vault: SessionVault
+    private let hardened: HardenedConfig
+    private let redirectDelegate: RedirectGuardDelegate?
     private let session: URLSession
     private var tabs: [String: TabState] = [:]
     private var cache: [String: CacheEntry] = [:]
@@ -37,8 +64,9 @@ public actor Tier0Engine {
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
-    public init(vault: SessionVault) {
+    public init(vault: SessionVault, hardened: HardenedConfig = .disabled) {
         self.vault = vault
+        self.hardened = hardened
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -52,11 +80,21 @@ public actor Tier0Engine {
             "Accept-Language": "en-US,en;q=0.9",
             "Accept-Encoding": "gzip, deflate, br",
         ]
-        self.session = URLSession(configuration: config)
+        if hardened.enabled {
+            let delegate = RedirectGuardDelegate(hardened: hardened)
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        } else {
+            self.redirectDelegate = nil
+            self.session = URLSession(configuration: config)
+        }
     }
 
     public func prefetch(url: String, profile: String = "default") async -> Bool {
         let normalized = Self.normalizeURL(url)
+        if hardened.enabled && !hardened.isURLAllowed(normalized) {
+            return false
+        }
         guard let targetURL = URL(string: normalized), targetURL.scheme != nil else { return false }
         return (try? await fetch(url: targetURL, profile: profile, method: "GET", body: nil, allowCache: true)) != nil
     }
@@ -68,6 +106,9 @@ public actor Tier0Engine {
 
     public func open(tabId: String, url: String, profile: String) async throws -> SemanticSnapshot {
         let normalized = Self.normalizeURL(url)
+        if hardened.enabled && !hardened.isURLAllowed(normalized) {
+            throw SlimError.invalidURL("Blocked by --bfc-hardened allowlist: \(normalized)")
+        }
         guard let targetURL = URL(string: normalized), targetURL.scheme != nil else {
             throw SlimError.invalidURL(url)
         }
@@ -461,6 +502,9 @@ public actor Tier0Engine {
         body: Data?,
         allowCache: Bool
     ) async throws -> (html: String, finalURL: URL, elapsedMs: Double) {
+        if hardened.enabled && !hardened.isURLAllowed(url.absoluteString) {
+            throw SlimError.invalidURL("Blocked by --bfc-hardened allowlist: \(url.absoluteString)")
+        }
         let start = CFAbsoluteTimeGetCurrent()
         let key = cacheKey(profile: profile, url: url.absoluteString)
         if allowCache, method == "GET", let entry = cache[key] {
@@ -533,6 +577,20 @@ public actor Tier0Engine {
 
         let finalURL = response.url ?? url
 
+        if hardened.enabled {
+            if let status = httpResp?.statusCode, (300..<400).contains(status),
+               let location = httpResp?.value(forHTTPHeaderField: "Location")
+            {
+                let resolved = URL(string: location, relativeTo: finalURL)?.absoluteURL.absoluteString ?? location
+                if !hardened.isURLAllowed(resolved) {
+                    throw SlimError.invalidURL("Blocked redirect by --bfc-hardened allowlist: \(resolved)")
+                }
+            }
+            if !hardened.isURLAllowed(finalURL.absoluteString) {
+                throw SlimError.invalidURL("Blocked by --bfc-hardened allowlist: \(finalURL.absoluteString)")
+            }
+        }
+
         if let httpResp {
             await persistCookies(from: httpResp, finalURL: finalURL, profile: profile)
         }
@@ -594,6 +652,19 @@ public actor Tier0Engine {
         guard let (data, response) = try? await performRequestWithSlot(request, host: host) else { return }
         let finalURL = response.url ?? url
         guard let httpResp = response as? HTTPURLResponse else { return }
+        if hardened.enabled {
+            if (300..<400).contains(httpResp.statusCode),
+               let location = httpResp.value(forHTTPHeaderField: "Location")
+            {
+                let resolved = URL(string: location, relativeTo: finalURL)?.absoluteURL.absoluteString ?? location
+                if !hardened.isURLAllowed(resolved) {
+                    return
+                }
+            }
+            if !hardened.isURLAllowed(finalURL.absoluteString) {
+                return
+            }
+        }
         await persistCookies(from: httpResp, finalURL: finalURL, profile: profile)
 
         guard epoch == cacheEpoch else { return }

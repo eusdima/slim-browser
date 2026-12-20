@@ -115,6 +115,7 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
     }
 
     private let vault: SessionVault
+    private let hardened: HardenedConfig
     private var offscreenWindow: NSWindow?
     private var tabs: [String: ManagedTab] = [:]
     private var webViewToTabId: [ObjectIdentifier: String] = [:]
@@ -131,10 +132,12 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
 
     private var adblockRuleList: WKContentRuleList?
     private var headlessDietRuleList: WKContentRuleList?
+    private var bfcAllowlistRuleList: WKContentRuleList?
     private var rulesCompiled = false
 
-    public init(vault: SessionVault) {
+    public init(vault: SessionVault, hardened: HardenedConfig = .disabled) {
         self.vault = vault
+        self.hardened = hardened
         super.init()
     }
 
@@ -177,6 +180,20 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
             self.headlessDietRuleList = try? await store?.compileContentRuleList(
                 forIdentifier: "slim-headless-diet",
                 encodedContentRuleList: Self.headlessDietRulesJSON
+            )
+        }
+
+        if hardened.enabled {
+            let escapedHost = hardened.allowedHost.replacingOccurrences(of: ".", with: "\\\\.")
+            let allowlistJSON = """
+            [
+              {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+              {"trigger":{"url-filter":"^https?://\(escapedHost):\(hardened.allowedPort)(/|$)"},"action":{"type":"ignore-previous-rules"}}
+            ]
+            """
+            self.bfcAllowlistRuleList = try? await store?.compileContentRuleList(
+                forIdentifier: "slim-bfc-allowlist",
+                encodedContentRuleList: allowlistJSON
             )
         }
     }
@@ -227,6 +244,9 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
         profile: String = "default",
         interactionState: Data? = nil
     ) async throws -> SemanticSnapshot {
+        if hardened.enabled && !hardened.isURLAllowed(url) {
+            throw SlimError.invalidURL("Blocked by --bfc-hardened allowlist: \(url)")
+        }
         guard let parsedURL = URL(string: url), parsedURL.scheme != nil else {
             throw SlimError.invalidURL(url)
         }
@@ -799,6 +819,9 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
             let q = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw
             urlString = "https://www.google.com/search?q=\(q)"
         }
+        if hardened.enabled && !hardened.isURLAllowed(urlString) {
+            return
+        }
         if let url = URL(string: urlString) {
             managed.webView.load(URLRequest(url: url))
             managed.takeoverWindow?.makeFirstResponder(managed.webView)
@@ -1157,6 +1180,9 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
             ucc.add(diet)
             hasDiet = true
         }
+        if hardened.enabled, let allowlist = bfcAllowlistRuleList {
+            ucc.add(allowlist)
+        }
 
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
         webView.isInspectable = true
@@ -1359,6 +1385,21 @@ public final class WebKitEngine: NSObject, WKNavigationDelegate, WKScriptMessage
     }
 
     // MARK: - WKNavigationDelegate
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if hardened.enabled {
+            let urlString = navigationAction.request.url?.absoluteString ?? ""
+            if urlString != "about:blank" && !hardened.isURLAllowed(urlString) {
+                decisionHandler(.cancel)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         syncTakeoverChrome(for: webView)
