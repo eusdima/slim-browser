@@ -6,6 +6,7 @@ use slim_term_proto::{
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +16,16 @@ fn main() {
     ExecEngine::raise_fd_limit();
 
     let sock_path = parse_socket_arg().unwrap_or_else(default_socket_path);
+
+    if let Some(parent) = Path::new(&sock_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("slim-termd: failed to create socket dir {}: {e}", parent.display());
+                std::process::exit(1);
+            }
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
 
     // If a live daemon is already bound to this socket, exit cleanly.
     if UnixStream::connect(&sock_path).is_ok() {
@@ -32,6 +43,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660));
 
     let index = Arc::new(WorkspaceManager::new());
     let engine = Arc::new(ExecEngine::new(Arc::clone(&index)));
@@ -70,6 +82,10 @@ fn handle_client(
     engine: &ExecEngine,
     sock_path: &str,
 ) {
+    if !verify_peer_uid(&stream) {
+        eprintln!("slim-termd: rejected client with mismatched UID");
+        return;
+    }
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -100,6 +116,34 @@ fn handle_client(
             }
         };
 
+        if let DaemonRequest::ProcSubscribe(p) = req {
+            let cursor = p.cursor.unwrap_or(0);
+            let mut disconnected = false;
+            let res = engine.subscribe_job(&p.job_id, cursor, |ev| {
+                match serde_json::to_string(&ev) {
+                    Ok(json) => {
+                        if writer.write_all(json.as_bytes()).is_err()
+                            || writer.write_all(b"\n").is_err()
+                            || writer.flush().is_err()
+                        {
+                            disconnected = true;
+                            return false;
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+            if let Err(e) = res {
+                let resp = DaemonResponse::err(start.elapsed().as_micros() as u64, e);
+                let _ = write_response(&mut writer, &resp);
+            }
+            if disconnected {
+                break;
+            }
+            continue;
+        }
+
         let is_shutdown = matches!(req, DaemonRequest::Shutdown);
         let resp = dispatch_request(req, index, engine, start);
         let _ = write_response(&mut writer, &resp);
@@ -110,6 +154,31 @@ fn handle_client(
             std::process::exit(0);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_peer_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&mut cred as *mut libc::xucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    cred.cr_uid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_peer_uid(_stream: &UnixStream) -> bool {
+    true
 }
 
 fn write_response(writer: &mut UnixStream, resp: &DaemonResponse) -> std::io::Result<()> {
@@ -182,8 +251,40 @@ fn dispatch_request(
             Ok(res) => DaemonResponse::success(dur(), &res),
             Err(e) => DaemonResponse::err(dur(), e),
         },
+        DaemonRequest::ProcSubscribe(_) => {
+            DaemonResponse::err(dur(), "proc_subscribe must be handled on streaming connection")
+        }
+        DaemonRequest::JobsList => {
+            let res = engine.jobs_list();
+            DaemonResponse::success(dur(), &res)
+        }
+        DaemonRequest::TmuxList => {
+            let res = engine.tmux_list();
+            DaemonResponse::success(dur(), &res)
+        }
+        DaemonRequest::TmuxAttach {
+            target,
+            label,
+            cols,
+            rows,
+        } => {
+            let res = engine.tmux_attach(&target, label, cols, rows);
+            DaemonResponse::success(dur(), &res)
+        }
         DaemonRequest::SessionsList => {
             let res = engine.sessions_list();
+            DaemonResponse::success(dur(), &res)
+        }
+        DaemonRequest::SetSessionPolicy(p) => {
+            let res = engine.set_session_policy(p);
+            DaemonResponse::success(dur(), &res)
+        }
+        DaemonRequest::GetSessionPolicy { session_id } => {
+            let res = engine.get_session_policy(&session_id);
+            DaemonResponse::success(dur(), &res)
+        }
+        DaemonRequest::FileLease(p) => {
+            let res = engine.file_lease(&p);
             DaemonResponse::success(dur(), &res)
         }
     }
@@ -243,6 +344,9 @@ fn build_ctx_bundle(
             cache: true,
             compact: true,
             background: false,
+            label: None,
+            agent_kind: None,
+            role: None,
         })
     } else {
         None
@@ -285,6 +389,11 @@ fn build_ctx_bundle(
     let max_chars = params.max_tokens.saturating_mul(4).max(256);
     let mut compact = String::with_capacity(max_chars.min(16_384));
     compact.push_str(&format!("# workspace: {ws} (fs_gen={fs_gen})\n"));
+
+    let pinned_section = build_pinned_context(&ws, params, engine);
+    if !pinned_section.is_empty() {
+        append_bounded(&mut compact, &pinned_section, max_chars);
+    }
 
     if let Some(ref gs) = git_status {
         append_bounded(&mut compact, &format!("## git status\n{gs}\n"), max_chars);
@@ -335,6 +444,69 @@ fn build_ctx_bundle(
         git_status,
         compact_text: compact,
     })
+}
+
+fn build_pinned_context(ws: &str, params: &CtxBundleParams, engine: &ExecEngine) -> String {
+    const MAX_PINNED_FILES: usize = 8;
+    const MAX_PINNED_BYTES: usize = 4096;
+
+    let mut merged_paths: Vec<String> = Vec::new();
+    for p in &params.context_paths {
+        if !p.is_empty() && !merged_paths.contains(p) {
+            merged_paths.push(p.clone());
+        }
+    }
+    if let Some(ref sid) = params.session_id {
+        let policy = engine.get_session_policy(sid);
+        for p in policy.context_paths {
+            if !p.is_empty() && !merged_paths.contains(&p) {
+                merged_paths.push(p);
+            }
+        }
+    }
+    if merged_paths.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let mut count = 0usize;
+    for raw_path in &merged_paths {
+        if count >= MAX_PINNED_FILES {
+            break;
+        }
+        let p = Path::new(raw_path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(ws).join(p)
+        };
+        if !full.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        let truncated = bytes.len() > MAX_PINNED_BYTES;
+        let slice = if truncated {
+            &bytes[..MAX_PINNED_BYTES]
+        } else {
+            &bytes[..]
+        };
+        let text = String::from_utf8_lossy(slice);
+        if count == 0 {
+            out.push_str("## pinned context\n");
+        }
+        out.push_str(&format!("### {raw_path}\n"));
+        out.push_str(&text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        if truncated {
+            out.push_str("... (truncated at 4096 bytes)\n");
+        }
+        count += 1;
+    }
+    out
 }
 
 fn append_bounded(buf: &mut String, chunk: &str, max_chars: usize) -> bool {

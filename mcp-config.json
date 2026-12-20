@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "slim-browser": {
+      "command": "slim",
+      "args": ["mcp"]
+    },
+    "slim-term": {
+      "command": "slim-term",
+      "args": ["mcp"]
+    },
+    "slim-git": {
+      "command": "slim-git",
+      "args": ["mcp"]
+    }
+  }
+}

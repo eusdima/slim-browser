@@ -2,6 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub fn default_socket_path() -> String {
+    if let Ok(sock) = std::env::var("SLIM_TERM_SOCK") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return format!("{trimmed}/.local/state/slim-term/daemon.sock");
+        }
+    }
     let uid = unsafe { getuid_fallback() };
     format!("/tmp/slim-term-{uid}.sock")
 }
@@ -31,7 +43,22 @@ pub enum DaemonRequest {
     ExecBatch(ExecBatchParams),
     ProcWait(ProcWaitParams),
     ProcCtl(ProcCtlParams),
+    ProcSubscribe(ProcSubscribeParams),
+    JobsList,
+    TmuxList,
+    TmuxAttach {
+        target: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
+    },
     SessionsList,
+    SetSessionPolicy(SessionPolicyParams),
+    GetSessionPolicy { session_id: String },
+    FileLease(FileLeaseParams),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +164,49 @@ pub struct CtxBundleParams {
     pub include_git: bool,
     #[serde(default = "default_4000")]
     pub max_tokens: usize,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub context_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionPolicyParams {
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    #[serde(default)]
+    pub read_roots: Vec<String>,
+    #[serde(default)]
+    pub write_roots: Vec<String>,
+    #[serde(default)]
+    pub deny_cmds: Vec<String>,
+    #[serde(default)]
+    pub context_paths: Vec<String>,
+    #[serde(default)]
+    pub qos: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLeaseParams {
+    pub action: String, // acquire | release | list | check
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileLeaseConflict {
+    pub path: String,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileLeaseResult {
+    pub ok: bool,
+    pub acquired: Vec<String>,
+    pub conflicts: Vec<FileLeaseConflict>,
+    pub leases: Vec<FileLeaseConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +230,12 @@ pub struct ExecRunParams {
     pub compact: bool,
     #[serde(default)]
     pub background: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub agent_kind: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,13 +259,73 @@ pub struct ProcWaitParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcCtlParams {
     pub job_id: String,
-    pub action: String, // status | stdin | signal | kill | tail
+    pub action: String, // status | stdin | signal | kill | tail | resize
     #[serde(default)]
     pub data: Option<String>,
     #[serde(default)]
     pub signal: Option<i32>,
     #[serde(default)]
     pub cursor: Option<usize>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcSubscribeParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub cursor: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum StreamEvent {
+    Chunk {
+        job_id: String,
+        data: String,
+        cursor: usize,
+    },
+    PromptDetected {
+        job_id: String,
+        prompt: String,
+    },
+    Exit {
+        job_id: String,
+        exit_code: Option<i32>,
+        duration_us: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub job_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub pid: i32,
+    pub cwd: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for_prompt: Option<String>,
+    pub started_at: u64,
+    pub is_pty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmuxPane {
+    pub target: String,
+    pub session: String,
+    pub window: String,
+    pub pane: String,
+    pub command: String,
+    pub cwd: String,
+    pub pid: u32,
+    pub title: String,
 }
 
 // MARK: - Result Structs

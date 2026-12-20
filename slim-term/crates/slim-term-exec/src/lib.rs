@@ -5,16 +5,18 @@ use regex::Regex;
 use rustc_hash::FxHashMap;
 use slim_term_index::WorkspaceManager;
 use slim_term_proto::{
-    DaemonStats, ExecBatchParams, ExecBatchResult, ExecResult, ExecRunParams, FsBuiltinParams,
-    ProcCtlParams, ProcWaitParams, SessionSummary,
+    DaemonStats, ExecBatchParams, ExecBatchResult, ExecResult, ExecRunParams, FileLeaseConflict,
+    FileLeaseParams, FileLeaseResult, FsBuiltinParams, JobSummary, ProcCtlParams, ProcWaitParams,
+    SessionPolicyParams, SessionSummary, StreamEvent, TmuxPane,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::os::fd::RawFd;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PTYS: usize = 64;
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -30,15 +32,20 @@ pub struct VirtualSession {
     pub env: BTreeMap<String, String>,
     pub command_count: u64,
     pub last_exit_code: Option<i32>,
+    pub policy: SessionPolicyParams,
 }
 
 impl VirtualSession {
-    fn new(cwd: String) -> Self {
+    fn new(session_id: &str, cwd: String) -> Self {
         Self {
             cwd,
             env: BTreeMap::new(),
             command_count: 0,
             last_exit_code: None,
+            policy: SessionPolicyParams {
+                session_id: session_id.to_string(),
+                ..SessionPolicyParams::default()
+            },
         }
     }
 
@@ -147,16 +154,54 @@ struct JobState {
 pub struct JobHandle {
     pub job_id: String,
     pub session_id: String,
+    pub label: Option<String>,
+    pub agent_kind: Option<String>,
+    pub role: Option<String>,
     pub pid: libc::pid_t,
     pub cwd: String,
     pub tier: String,
-    pub started_at: Instant,
+    pub is_pty: bool,
+    pub started_at: u64,
+    started_instant: Instant,
     stdin_fd: Mutex<Option<RawFd>>,
     state: Mutex<JobState>,
     cvar: Condvar,
+    notifier: (Mutex<u64>, Condvar),
 }
 
 impl JobHandle {
+    fn notify_update(&self) {
+        let (lock, cvar) = &self.notifier;
+        let mut ver = lock.lock().unwrap();
+        *ver = ver.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    fn resize_pty(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if !self.is_pty {
+            return Err(format!("job {} is not a PTY", self.job_id));
+        }
+        let guard = self.stdin_fd.lock().unwrap();
+        let Some(fd) = *guard else {
+            return Err("PTY master fd is closed".to_string());
+        };
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+        if rc != 0 {
+            Err(format!(
+                "TIOCSWINSZ failed: {}",
+                std::io::Error::last_os_error()
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn close_stdin(&self) {
         if let Some(fd) = self.stdin_fd.lock().unwrap().take() {
             unsafe {
@@ -204,6 +249,7 @@ impl Drop for JobHandle {
 pub struct ExecEngine {
     index: Arc<WorkspaceManager>,
     sessions: RwLock<FxHashMap<String, VirtualSession>>,
+    leases: RwLock<FxHashMap<String, String>>,
     jobs: RwLock<FxHashMap<String, Arc<JobHandle>>>,
     cache: Mutex<FxHashMap<CacheKey, CacheEntry>>,
     cache_clock: AtomicU64,
@@ -222,6 +268,7 @@ impl ExecEngine {
         Self {
             index,
             sessions: RwLock::new(FxHashMap::default()),
+            leases: RwLock::new(FxHashMap::default()),
             jobs: RwLock::new(FxHashMap::default()),
             cache: Mutex::new(FxHashMap::default()),
             cache_clock: AtomicU64::new(1),
@@ -272,11 +319,11 @@ impl ExecEngine {
         session_id: &str,
         cwd_override: Option<&str>,
         extra_env: &BTreeMap<String, String>,
-    ) -> (String, BTreeMap<String, String>) {
+    ) -> (String, BTreeMap<String, String>, SessionPolicyParams) {
         let mut sessions = self.sessions.write().unwrap();
         let sess = sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| VirtualSession::new(Self::default_cwd()));
+            .or_insert_with(|| VirtualSession::new(session_id, Self::default_cwd()));
 
         let effective_cwd = if let Some(c) = cwd_override {
             let p = std::path::Path::new(c);
@@ -297,7 +344,7 @@ impl ExecEngine {
         for (k, v) in extra_env {
             env.insert(k.clone(), v.clone());
         }
-        (effective_cwd, env)
+        (effective_cwd, env, sess.policy.clone())
     }
 
     fn record_session_outcome(
@@ -309,13 +356,142 @@ impl ExecEngine {
         let mut sessions = self.sessions.write().unwrap();
         let sess = sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| VirtualSession::new(Self::default_cwd()));
+            .or_insert_with(|| VirtualSession::new(session_id, Self::default_cwd()));
         sess.command_count += 1;
         if exit_code.is_some() {
             sess.last_exit_code = exit_code;
         }
         if let Some(c) = new_cwd {
             sess.cwd = c.to_string();
+        }
+    }
+
+    // MARK: - Session Policies & File-Lease Broker
+
+    pub fn set_session_policy(&self, params: SessionPolicyParams) -> SessionPolicyParams {
+        let mut sessions = self.sessions.write().unwrap();
+        let sess = sessions
+            .entry(params.session_id.clone())
+            .or_insert_with(|| VirtualSession::new(&params.session_id, Self::default_cwd()));
+        sess.policy = params.clone();
+        params
+    }
+
+    pub fn get_session_policy(&self, session_id: &str) -> SessionPolicyParams {
+        let sessions = self.sessions.read().unwrap();
+        sessions
+            .get(session_id)
+            .map(|s| s.policy.clone())
+            .unwrap_or_else(|| SessionPolicyParams {
+                session_id: session_id.to_string(),
+                ..SessionPolicyParams::default()
+            })
+    }
+
+    pub fn file_lease(&self, params: &FileLeaseParams) -> FileLeaseResult {
+        match params.action.as_str() {
+            "acquire" => {
+                let mut norm_paths = Vec::with_capacity(params.paths.len());
+                for p in &params.paths {
+                    let norm = normalize_lease_path(p);
+                    if !norm_paths.contains(&norm) {
+                        norm_paths.push(norm);
+                    }
+                }
+                let mut leases = self.leases.write().unwrap();
+                let mut conflicts = Vec::new();
+                for path in &norm_paths {
+                    if let Some(owner) = leases.get(path) {
+                        if owner != &params.session_id {
+                            conflicts.push(FileLeaseConflict {
+                                path: path.clone(),
+                                owner: owner.clone(),
+                            });
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    return FileLeaseResult {
+                        ok: false,
+                        acquired: Vec::new(),
+                        conflicts,
+                        leases: Vec::new(),
+                    };
+                }
+                for path in &norm_paths {
+                    leases.insert(path.clone(), params.session_id.clone());
+                }
+                FileLeaseResult {
+                    ok: true,
+                    acquired: norm_paths,
+                    conflicts: Vec::new(),
+                    leases: Vec::new(),
+                }
+            }
+            "release" => {
+                let mut leases = self.leases.write().unwrap();
+                if params.paths.is_empty() {
+                    leases.retain(|_, owner| owner != &params.session_id);
+                } else {
+                    for p in &params.paths {
+                        let norm = normalize_lease_path(p);
+                        if leases.get(&norm).map(String::as_str) == Some(params.session_id.as_str())
+                        {
+                            leases.remove(&norm);
+                        }
+                    }
+                }
+                FileLeaseResult {
+                    ok: true,
+                    acquired: Vec::new(),
+                    conflicts: Vec::new(),
+                    leases: Vec::new(),
+                }
+            }
+            "list" => {
+                let leases = self.leases.read().unwrap();
+                let mut out: Vec<FileLeaseConflict> = leases
+                    .iter()
+                    .map(|(path, owner)| FileLeaseConflict {
+                        path: path.clone(),
+                        owner: owner.clone(),
+                    })
+                    .collect();
+                out.sort_by(|a, b| a.path.cmp(&b.path));
+                FileLeaseResult {
+                    ok: true,
+                    acquired: Vec::new(),
+                    conflicts: Vec::new(),
+                    leases: out,
+                }
+            }
+            "check" => {
+                let leases = self.leases.read().unwrap();
+                let mut conflicts = Vec::new();
+                for p in &params.paths {
+                    let norm = normalize_lease_path(p);
+                    if let Some(owner) = leases.get(&norm) {
+                        if owner != &params.session_id {
+                            conflicts.push(FileLeaseConflict {
+                                path: norm,
+                                owner: owner.clone(),
+                            });
+                        }
+                    }
+                }
+                FileLeaseResult {
+                    ok: conflicts.is_empty(),
+                    acquired: Vec::new(),
+                    conflicts,
+                    leases: Vec::new(),
+                }
+            }
+            _ => FileLeaseResult {
+                ok: false,
+                acquired: Vec::new(),
+                conflicts: Vec::new(),
+                leases: Vec::new(),
+            },
         }
     }
 
@@ -341,7 +517,28 @@ impl ExecEngine {
 
     pub fn run_builtin(&self, params: &FsBuiltinParams) -> ExecResult {
         let start = Instant::now();
-        let (cwd, env) = self.resolve_session(&params.session_id, params.cwd.as_deref(), &BTreeMap::new());
+        let (cwd, env, policy) =
+            self.resolve_session(&params.session_id, params.cwd.as_deref(), &BTreeMap::new());
+        let _qos_guard = apply_qos_guard(policy.qos.as_deref());
+
+        if let Err(msg) = check_builtin_policy(&params.op, &params.args, &cwd, &env, &policy) {
+            self.record_session_outcome(&params.session_id, Some(126), None);
+            return ExecResult {
+                session_id: params.session_id.clone(),
+                job_id: None,
+                tier: "T0".to_string(),
+                exit_code: Some(126),
+                running: false,
+                prompt_detected: None,
+                cached: false,
+                duration_us: start.elapsed().as_micros() as u64,
+                stdout: String::new(),
+                stderr: Some(msg.to_string()),
+                spill_path: None,
+                cwd,
+            };
+        }
+
         let job_id = self.next_job_id();
 
         self.tier0_calls.fetch_add(1, Ordering::Relaxed);
@@ -400,11 +597,32 @@ impl ExecEngine {
 
     pub fn exec_run(&self, params: &ExecRunParams) -> ExecResult {
         let start = Instant::now();
-        let (cwd, env) = self.resolve_session(&params.session_id, params.cwd.as_deref(), &params.env);
+        let (cwd, env, policy) =
+            self.resolve_session(&params.session_id, params.cwd.as_deref(), &params.env);
+        let _qos_guard = apply_qos_guard(policy.qos.as_deref());
         let mode = params.mode.as_str();
 
         // Parse direct invocation if args is empty and no shell metacharacters
         let (parsed_prog, parsed_args, needs_shell) = parse_command(&params.cmd, &params.args);
+
+        // 0. Enforce session deny_cmds policy
+        if is_cmd_denied(&params.cmd, &parsed_prog, &parsed_args, &policy) {
+            self.record_session_outcome(&params.session_id, Some(126), None);
+            return ExecResult {
+                session_id: params.session_id.clone(),
+                job_id: None,
+                tier: "T0".to_string(),
+                exit_code: Some(126),
+                running: false,
+                prompt_detected: None,
+                cached: false,
+                duration_us: start.elapsed().as_micros() as u64,
+                stdout: String::new(),
+                stderr: Some("Permission denied: command blocked by session policy".to_string()),
+                spill_path: None,
+                cwd,
+            };
+        }
 
         // 1. Check read-only memoization cache (non-background, cache enabled, non-pty)
         let cacheable = params.cache
@@ -444,6 +662,24 @@ impl ExecEngine {
             && !needs_shell
             && tier0::is_tier0_builtin(&parsed_prog)
         {
+            if let Err(msg) = check_builtin_policy(&parsed_prog, &parsed_args, &cwd, &env, &policy)
+            {
+                self.record_session_outcome(&params.session_id, Some(126), None);
+                return ExecResult {
+                    session_id: params.session_id.clone(),
+                    job_id: None,
+                    tier: "T0".to_string(),
+                    exit_code: Some(126),
+                    running: false,
+                    prompt_detected: None,
+                    cached: false,
+                    duration_us: start.elapsed().as_micros() as u64,
+                    stdout: String::new(),
+                    stderr: Some(msg.to_string()),
+                    spill_path: None,
+                    cwd,
+                };
+            }
             if let Some(outcome) = tier0::run_tier0(&parsed_prog, &parsed_args, &cwd, &env) {
                 self.tier0_calls.fetch_add(1, Ordering::Relaxed);
                 if let Some(ref mutated) = outcome.mutated_path {
@@ -596,6 +832,10 @@ impl ExecEngine {
                 spawned.stdout_rd,
                 Some(spawned.stderr_rd),
                 start,
+                false,
+                params.label.clone(),
+                params.agent_kind.clone(),
+                params.role.clone(),
                 None,
                 heavy_guard,
             );
@@ -725,6 +965,10 @@ impl ExecEngine {
                 master_fd,
                 None,
                 start,
+                true,
+                params.label.clone(),
+                params.agent_kind.clone(),
+                params.role.clone(),
                 Some(pty_guard),
                 heavy_guard,
             );
@@ -778,16 +1022,29 @@ impl ExecEngine {
         stdout_fd: RawFd,
         stderr_fd: Option<RawFd>,
         start: Instant,
+        is_pty: bool,
+        label: Option<String>,
+        agent_kind: Option<String>,
+        role: Option<String>,
         pty_guard: Option<PtySlotGuard>,
         heavy_guard: Option<HeavyBuildGuard>,
     ) -> ExecResult {
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let handle = Arc::new(JobHandle {
             job_id: job_id.clone(),
             session_id: session_id.clone(),
+            label,
+            agent_kind,
+            role,
             pid,
             cwd: cwd.clone(),
             tier: tier.clone(),
-            started_at: start,
+            is_pty,
+            started_at,
+            started_instant: start,
             stdin_fd: Mutex::new(stdin_fd),
             state: Mutex::new(JobState {
                 stdout: Vec::new(),
@@ -796,6 +1053,7 @@ impl ExecEngine {
                 exit_code: None,
             }),
             cvar: Condvar::new(),
+            notifier: (Mutex::new(0), Condvar::new()),
         });
 
         self.jobs
@@ -892,7 +1150,7 @@ impl ExecEngine {
             running,
             prompt_detected: detected_prompt,
             cached: false,
-            duration_us: handle.started_at.elapsed().as_micros() as u64,
+            duration_us: handle.started_instant.elapsed().as_micros() as u64,
             stdout: compacted.text,
             stderr: if cleaned_err.is_empty() {
                 None
@@ -931,6 +1189,11 @@ impl ExecEngine {
                 handle.close_stdin();
             }
             "tail" => {}
+            "resize" => {
+                let cols = params.cols.unwrap_or(120);
+                let rows = params.rows.unwrap_or(40);
+                handle.resize_pty(cols, rows)?;
+            }
             other => return Err(format!("unknown proc_ctl action: {other}")),
         }
 
@@ -962,7 +1225,7 @@ impl ExecEngine {
                 None
             },
             cached: false,
-            duration_us: handle.started_at.elapsed().as_micros() as u64,
+            duration_us: handle.started_instant.elapsed().as_micros() as u64,
             stdout: cleaned_out,
             stderr: if cleaned_err.is_empty() {
                 None
@@ -972,6 +1235,194 @@ impl ExecEngine {
             spill_path: None,
             cwd: handle.cwd.clone(),
         })
+    }
+
+    pub fn subscribe_job(
+        &self,
+        job_id: &str,
+        cursor: usize,
+        mut on_event: impl FnMut(StreamEvent) -> bool,
+    ) -> Result<(), String> {
+        let handle = self
+            .jobs
+            .read()
+            .unwrap()
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown job_id: {job_id}"))?;
+
+        let mut cur = cursor;
+        let mut last_prompt: Option<String> = None;
+
+        loop {
+            let seen_ver = *handle.notifier.0.lock().unwrap();
+
+            let (new_bytes, running, exit_code) = {
+                let st = handle.state.lock().unwrap();
+                let total_len = st.stdout.len();
+                let bytes = if cur < total_len {
+                    let slice = st.stdout[cur..].to_vec();
+                    cur = total_len;
+                    Some(slice)
+                } else {
+                    None
+                };
+                (bytes, st.running, st.exit_code)
+            };
+
+            if let Some(bytes) = new_bytes {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let keep_going = on_event(StreamEvent::Chunk {
+                    job_id: handle.job_id.clone(),
+                    data: text.clone(),
+                    cursor: cur,
+                });
+                if !keep_going {
+                    return Ok(());
+                }
+                if running {
+                    if let Some(prompt) = compact::detect_prompt(&text) {
+                        if last_prompt.as_deref() != Some(prompt.as_str()) {
+                            last_prompt = Some(prompt.clone());
+                            let keep_going = on_event(StreamEvent::PromptDetected {
+                                job_id: handle.job_id.clone(),
+                                prompt,
+                            });
+                            if !keep_going {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !running {
+                let _ = on_event(StreamEvent::Exit {
+                    job_id: handle.job_id.clone(),
+                    exit_code,
+                    duration_us: handle.started_instant.elapsed().as_micros() as u64,
+                });
+                return Ok(());
+            }
+
+            let (lock, cvar) = &handle.notifier;
+            let mut ver = lock.lock().unwrap();
+            while *ver == seen_ver {
+                ver = cvar.wait(ver).unwrap();
+            }
+        }
+    }
+
+    pub fn jobs_list(&self) -> Vec<JobSummary> {
+        let jobs = self.jobs.read().unwrap();
+        let mut out: Vec<JobSummary> = jobs
+            .values()
+            .map(|j| {
+                let st = j.state.lock().unwrap();
+                let status = if st.running {
+                    "running".to_string()
+                } else {
+                    "exited".to_string()
+                };
+                let waiting_for_prompt = if st.running {
+                    let raw = String::from_utf8_lossy(&st.stdout);
+                    compact::detect_prompt(&raw)
+                } else {
+                    None
+                };
+                JobSummary {
+                    job_id: j.job_id.clone(),
+                    label: j.label.clone(),
+                    agent_kind: j.agent_kind.clone(),
+                    role: j.role.clone(),
+                    pid: j.pid,
+                    cwd: j.cwd.clone(),
+                    status,
+                    waiting_for_prompt,
+                    started_at: j.started_at,
+                    is_pty: j.is_pty,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.job_id.cmp(&b.job_id)));
+        out
+    }
+
+    pub fn tmux_list(&self) -> Vec<TmuxPane> {
+        let fmt = "#{session_name}:#{window_index}.#{pane_index}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_title}";
+        let output = match std::process::Command::new("tmux")
+            .args(["list-panes", "-a", "-F", fmt])
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            _ => return Vec::new(),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut panes = Vec::new();
+        for line in stdout.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 8 {
+                continue;
+            }
+            panes.push(TmuxPane {
+                target: parts[0].to_string(),
+                session: parts[1].to_string(),
+                window: parts[2].to_string(),
+                pane: parts[3].to_string(),
+                command: parts[4].to_string(),
+                cwd: parts[5].to_string(),
+                pid: parts[6].parse().unwrap_or(0),
+                title: parts[7..].join("\t"),
+            });
+        }
+        panes
+    }
+
+    pub fn tmux_attach(
+        &self,
+        target: &str,
+        label: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> ExecResult {
+        let params = ExecRunParams {
+            session_id: "tmux".to_string(),
+            cmd: "tmux".to_string(),
+            args: vec![
+                "attach-session".to_string(),
+                "-t".to_string(),
+                target.to_string(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pty".to_string(),
+            timeout_ms: 30_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: label.or_else(|| Some(format!("tmux:{target}"))),
+            agent_kind: Some("tmux".to_string()),
+            role: None,
+        };
+        let res = self.exec_run(&params);
+        if let Some(ref jid) = res.job_id {
+            if cols.is_some() || rows.is_some() {
+                let _ = self.proc_ctl(&ProcCtlParams {
+                    job_id: jid.clone(),
+                    action: "resize".to_string(),
+                    data: None,
+                    signal: None,
+                    cursor: None,
+                    cols,
+                    rows,
+                });
+            }
+        }
+        res
     }
 
     // MARK: - Parallel Batch Execution
@@ -1616,10 +2067,13 @@ fn background_drain_loop(handle: Arc<JobHandle>, stdout_fd: RawFd, stderr_fd: Op
             libc::kill(-handle.pid, libc::SIGKILL);
         }
         let code = reap_child(handle.pid);
-        let mut st = handle.state.lock().unwrap();
-        st.running = false;
-        st.exit_code = code;
-        handle.cvar.notify_all();
+        {
+            let mut st = handle.state.lock().unwrap();
+            st.running = false;
+            st.exit_code = code;
+            handle.cvar.notify_all();
+        }
+        handle.notify_update();
         return;
     }
 
@@ -1659,9 +2113,12 @@ fn background_drain_loop(handle: Arc<JobHandle>, stdout_fd: RawFd, stderr_fd: Op
                 chunk.clear();
                 let done = read_nonblock_into(fd, &mut chunk) || eof_flag || err_flag;
                 if !chunk.is_empty() {
-                    let mut st = handle.state.lock().unwrap();
-                    st.stdout.extend_from_slice(&chunk);
-                    handle.cvar.notify_all();
+                    {
+                        let mut st = handle.state.lock().unwrap();
+                        st.stdout.extend_from_slice(&chunk);
+                        handle.cvar.notify_all();
+                    }
+                    handle.notify_update();
                 }
                 if done {
                     unsafe {
@@ -1673,9 +2130,12 @@ fn background_drain_loop(handle: Arc<JobHandle>, stdout_fd: RawFd, stderr_fd: Op
                 chunk.clear();
                 let done = read_nonblock_into(fd, &mut chunk) || eof_flag || err_flag;
                 if !chunk.is_empty() {
-                    let mut st = handle.state.lock().unwrap();
-                    st.stderr.extend_from_slice(&chunk);
-                    handle.cvar.notify_all();
+                    {
+                        let mut st = handle.state.lock().unwrap();
+                        st.stderr.extend_from_slice(&chunk);
+                        handle.cvar.notify_all();
+                    }
+                    handle.notify_update();
                 }
                 if done {
                     unsafe {
@@ -1703,10 +2163,13 @@ fn background_drain_loop(handle: Arc<JobHandle>, stdout_fd: RawFd, stderr_fd: Op
 
     handle.close_stdin();
     let code = reap_child(handle.pid);
-    let mut st = handle.state.lock().unwrap();
-    st.running = false;
-    st.exit_code = code;
-    handle.cvar.notify_all();
+    {
+        let mut st = handle.state.lock().unwrap();
+        st.running = false;
+        st.exit_code = code;
+        handle.cvar.notify_all();
+    }
+    handle.notify_update();
 }
 
 fn query_darwin_rusage() -> (u64, u64) {
@@ -1722,5 +2185,676 @@ fn query_darwin_rusage() -> (u64, u64) {
         (info.ri_phys_footprint, info.ri_resident_size)
     } else {
         (0, 0)
+    }
+}
+
+// MARK: - Policy Enforcement, Path Normalization & QoS Helpers
+
+struct QosGuard {
+    #[cfg(target_os = "macos")]
+    restore: bool,
+}
+
+impl Drop for QosGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.restore {
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
+            }
+        }
+    }
+}
+
+fn apply_qos_guard(qos: Option<&str>) -> QosGuard {
+    #[cfg(target_os = "macos")]
+    {
+        if qos == Some("background") {
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            return QosGuard { restore: true };
+        }
+        QosGuard { restore: false }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = qos;
+        QosGuard {}
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn normalize_lease_path(raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return canon.to_string_lossy().into_owned();
+        }
+        return lexical_normalize(p).to_string_lossy().into_owned();
+    }
+    lexical_normalize(p).to_string_lossy().into_owned()
+}
+
+fn resolve_policy_path(cwd: &str, raw: &str) -> PathBuf {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        PathBuf::from(home).join(rest)
+    } else if raw == "~" {
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string()))
+    } else {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(cwd).join(p)
+        }
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&expanded) {
+        return canon;
+    }
+    let norm = lexical_normalize(&expanded);
+    let mut tail = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if parent.exists() {
+            let mut base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+fn path_under_roots(target: &str, roots: &[String], cwd: &str) -> bool {
+    let resolved_target = resolve_policy_path(cwd, target);
+    for root in roots {
+        let resolved_root = resolve_policy_path(cwd, root);
+        if resolved_target.starts_with(&resolved_root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_non_flag_args<'a>(args: &'a [String]) -> Vec<&'a str> {
+    args.iter()
+        .filter(|a| !(a.starts_with('-') && a.len() > 1))
+        .map(String::as_str)
+        .collect()
+}
+
+fn extract_head_tail_files<'a>(args: &'a [String]) -> Vec<&'a str> {
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-n" {
+            i += 2;
+            continue;
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        } else {
+            files.push(arg.as_str());
+        }
+        i += 1;
+    }
+    files
+}
+
+fn check_builtin_policy(
+    op: &str,
+    args: &[String],
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+    policy: &SessionPolicyParams,
+) -> Result<(), &'static str> {
+    if policy.read_roots.is_empty() && policy.write_roots.is_empty() {
+        return Ok(());
+    }
+
+    let mut read_targets: Vec<String> = Vec::new();
+    let mut write_targets: Vec<String> = Vec::new();
+
+    match op {
+        "mkdir" | "rm" => {
+            for a in extract_non_flag_args(args) {
+                write_targets.push(a.to_string());
+            }
+        }
+        "cp" => {
+            let paths = extract_non_flag_args(args);
+            if paths.len() >= 2 {
+                for src in &paths[..paths.len() - 1] {
+                    read_targets.push((*src).to_string());
+                }
+                write_targets.push(paths[paths.len() - 1].to_string());
+            }
+        }
+        "mv" => {
+            let paths = extract_non_flag_args(args);
+            if paths.len() >= 2 {
+                for src in &paths[..paths.len() - 1] {
+                    read_targets.push((*src).to_string());
+                    write_targets.push((*src).to_string());
+                }
+                write_targets.push(paths[paths.len() - 1].to_string());
+            }
+        }
+        "ls" | "tree" | "realpath" => {
+            let paths = extract_non_flag_args(args);
+            if paths.is_empty() {
+                read_targets.push(".".to_string());
+            } else {
+                for p in paths {
+                    read_targets.push(p.to_string());
+                }
+            }
+        }
+        "cat" | "wc" | "stat" => {
+            for p in extract_non_flag_args(args) {
+                read_targets.push(p.to_string());
+            }
+        }
+        "head" | "tail" => {
+            for p in extract_head_tail_files(args) {
+                read_targets.push(p.to_string());
+            }
+        }
+        "cd" => {
+            let target = args
+                .first()
+                .map(String::as_str)
+                .unwrap_or_else(|| env.get("HOME").map(String::as_str).unwrap_or("~"));
+            read_targets.push(target.to_string());
+        }
+        _ => {}
+    }
+
+    if !policy.write_roots.is_empty() {
+        for t in &write_targets {
+            if !path_under_roots(t, &policy.write_roots, cwd) {
+                return Err("Permission denied: path outside session write_roots");
+            }
+        }
+    }
+
+    if !policy.read_roots.is_empty() {
+        for t in &read_targets {
+            if !path_under_roots(t, &policy.read_roots, cwd) {
+                return Err("Permission denied: path outside session read_roots");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_cmd_denied(
+    raw_cmd: &str,
+    parsed_prog: &str,
+    parsed_args: &[String],
+    policy: &SessionPolicyParams,
+) -> bool {
+    if policy.deny_cmds.is_empty() {
+        return false;
+    }
+
+    let prog_base = Path::new(parsed_prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(parsed_prog);
+
+    let full_cmd = if parsed_args.is_empty() {
+        raw_cmd.trim().to_string()
+    } else {
+        format!("{parsed_prog} {}", parsed_args.join(" "))
+    };
+
+    for denied in &policy.deny_cmds {
+        let d = denied.trim();
+        if d.is_empty() {
+            continue;
+        }
+        if parsed_prog == d || prog_base == d {
+            return true;
+        }
+        if full_cmd == d
+            || full_cmd.starts_with(&format!("{d} "))
+            || full_cmd.starts_with(&format!("{d}\t"))
+        {
+            return true;
+        }
+        for segment in raw_cmd.split([';', '|', '&', '\n']) {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == d || seg.starts_with(&format!("{d} ")) || seg.starts_with(&format!("{d}\t")) {
+                return true;
+            }
+            if let Some(first_word) = seg.split_whitespace().next() {
+                let first_base = Path::new(first_word)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(first_word);
+                if first_word == d || first_base == d {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_engine() -> ExecEngine {
+        let index = Arc::new(WorkspaceManager::new());
+        ExecEngine::new(index)
+    }
+
+    #[test]
+    fn session_policy_roundtrip() {
+        let engine = make_engine();
+        let default_pol = engine.get_session_policy("agent-1");
+        assert_eq!(default_pol.session_id, "agent-1");
+        assert!(default_pol.read_roots.is_empty());
+        assert!(default_pol.write_roots.is_empty());
+
+        let pol = SessionPolicyParams {
+            session_id: "agent-1".to_string(),
+            read_roots: vec!["/tmp".to_string()],
+            write_roots: vec!["/tmp/jail".to_string()],
+            deny_cmds: vec!["rm".to_string(), "git push".to_string()],
+            context_paths: vec!["README.md".to_string()],
+            qos: Some("background".to_string()),
+        };
+        let saved = engine.set_session_policy(pol.clone());
+        assert_eq!(saved, pol);
+        assert_eq!(engine.get_session_policy("agent-1"), pol);
+    }
+
+    #[test]
+    fn builtin_write_and_read_jails_enforced() {
+        let engine = make_engine();
+        let base = std::env::temp_dir().join(format!("slim_term_jail_{}", std::process::id()));
+        let allowed_dir = base.join("allowed");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(allowed_dir.join("ok.txt"), "hello\n").unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "secret\n").unwrap();
+
+        engine.set_session_policy(SessionPolicyParams {
+            session_id: "jailed".to_string(),
+            read_roots: vec![allowed_dir.to_string_lossy().into_owned()],
+            write_roots: vec![allowed_dir.to_string_lossy().into_owned()],
+            deny_cmds: Vec::new(),
+            context_paths: Vec::new(),
+            qos: None,
+        });
+
+        // Allowed read
+        let ok_read = engine.run_builtin(&FsBuiltinParams {
+            session_id: "jailed".to_string(),
+            op: "cat".to_string(),
+            args: vec![allowed_dir.join("ok.txt").to_string_lossy().into_owned()],
+            cwd: Some(allowed_dir.to_string_lossy().into_owned()),
+        });
+        assert_eq!(ok_read.exit_code, Some(0));
+        assert_eq!(ok_read.stdout.trim(), "hello");
+
+        // Blocked read outside read_roots
+        let bad_read = engine.run_builtin(&FsBuiltinParams {
+            session_id: "jailed".to_string(),
+            op: "cat".to_string(),
+            args: vec![outside_dir.join("secret.txt").to_string_lossy().into_owned()],
+            cwd: Some(allowed_dir.to_string_lossy().into_owned()),
+        });
+        assert_eq!(bad_read.exit_code, Some(126));
+        assert!(bad_read.stderr.unwrap_or_default().contains("read_roots"));
+
+        // Allowed write
+        let ok_mkdir = engine.run_builtin(&FsBuiltinParams {
+            session_id: "jailed".to_string(),
+            op: "mkdir".to_string(),
+            args: vec!["sub".to_string()],
+            cwd: Some(allowed_dir.to_string_lossy().into_owned()),
+        });
+        assert_eq!(ok_mkdir.exit_code, Some(0));
+
+        // Blocked write outside write_roots
+        let bad_mkdir = engine.run_builtin(&FsBuiltinParams {
+            session_id: "jailed".to_string(),
+            op: "mkdir".to_string(),
+            args: vec![outside_dir.join("nope").to_string_lossy().into_owned()],
+            cwd: Some(allowed_dir.to_string_lossy().into_owned()),
+        });
+        assert_eq!(bad_mkdir.exit_code, Some(126));
+        assert!(
+            bad_mkdir
+                .stderr
+                .unwrap_or_default()
+                .contains("Permission denied: path outside session write_roots")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exec_run_deny_cmds_and_background_qos() {
+        let engine = make_engine();
+        engine.set_session_policy(SessionPolicyParams {
+            session_id: "s-deny".to_string(),
+            read_roots: Vec::new(),
+            write_roots: Vec::new(),
+            deny_cmds: vec!["rm".to_string(), "git push".to_string()],
+            context_paths: Vec::new(),
+            qos: Some("background".to_string()),
+        });
+
+        let blocked = engine.exec_run(&ExecRunParams {
+            session_id: "s-deny".to_string(),
+            cmd: "/bin/rm".to_string(),
+            args: vec!["-rf".to_string(), "/tmp/nonexistent".to_string()],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "auto".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: true,
+            background: false,
+            label: None,
+            agent_kind: None,
+            role: None,
+        });
+        assert_eq!(blocked.exit_code, Some(126));
+        assert_eq!(
+            blocked.stderr.as_deref(),
+            Some("Permission denied: command blocked by session policy")
+        );
+
+        let blocked_prefix = engine.exec_run(&ExecRunParams {
+            session_id: "s-deny".to_string(),
+            cmd: "git push --force".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "auto".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: true,
+            background: false,
+            label: None,
+            agent_kind: None,
+            role: None,
+        });
+        assert_eq!(blocked_prefix.exit_code, Some(126));
+
+        let allowed = engine.exec_run(&ExecRunParams {
+            session_id: "s-deny".to_string(),
+            cmd: "echo hello".to_string(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "auto".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: true,
+            background: false,
+            label: None,
+            agent_kind: None,
+            role: None,
+        });
+        assert_eq!(allowed.exit_code, Some(0));
+        assert_eq!(allowed.stdout.trim(), "hello");
+    }
+
+    #[test]
+    fn file_lease_atomic_acquire_check_list_release() {
+        let engine = make_engine();
+
+        // Agent 1 acquires a.rs and b.rs
+        let r1 = engine.file_lease(&FileLeaseParams {
+            action: "acquire".to_string(),
+            session_id: "a1".to_string(),
+            paths: vec!["./src/a.rs".to_string(), "src/b.rs".to_string()],
+        });
+        assert!(r1.ok);
+        assert_eq!(r1.acquired, vec!["src/a.rs", "src/b.rs"]);
+        assert!(r1.conflicts.is_empty());
+
+        // Agent 2 tries to acquire c.rs + a.rs -> must fail atomically (c.rs NOT acquired)
+        let r2 = engine.file_lease(&FileLeaseParams {
+            action: "acquire".to_string(),
+            session_id: "a2".to_string(),
+            paths: vec!["src/c.rs".to_string(), "src/a.rs".to_string()],
+        });
+        assert!(!r2.ok);
+        assert!(r2.acquired.is_empty());
+        assert_eq!(
+            r2.conflicts,
+            vec![FileLeaseConflict {
+                path: "src/a.rs".to_string(),
+                owner: "a1".to_string(),
+            }]
+        );
+
+        // Verify c.rs was NOT leaked into leases
+        let list = engine.file_lease(&FileLeaseParams {
+            action: "list".to_string(),
+            session_id: "a2".to_string(),
+            paths: Vec::new(),
+        });
+        assert!(list.ok);
+        assert_eq!(list.leases.len(), 2);
+
+        // Check without acquiring
+        let chk = engine.file_lease(&FileLeaseParams {
+            action: "check".to_string(),
+            session_id: "a2".to_string(),
+            paths: vec!["src/c.rs".to_string(), "src/b.rs".to_string()],
+        });
+        assert!(!chk.ok);
+        assert_eq!(chk.conflicts.len(), 1);
+        assert_eq!(chk.conflicts[0].path, "src/b.rs");
+
+        // Release all for a1
+        let rel = engine.file_lease(&FileLeaseParams {
+            action: "release".to_string(),
+            session_id: "a1".to_string(),
+            paths: Vec::new(),
+        });
+        assert!(rel.ok);
+
+        // Now a2 can acquire a.rs
+        let r3 = engine.file_lease(&FileLeaseParams {
+            action: "acquire".to_string(),
+            session_id: "a2".to_string(),
+            paths: vec!["src/a.rs".to_string()],
+        });
+        assert!(r3.ok);
+    }
+
+    #[test]
+    fn jobs_list_reports_agent_metadata_and_status() {
+        let engine = make_engine();
+        let started = engine.exec_run(&ExecRunParams {
+            session_id: "agent-s1".to_string(),
+            cmd: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo ready; sleep 0.2".to_string()],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pipe".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: Some("worker-alpha".to_string()),
+            agent_kind: Some("claude".to_string()),
+            role: Some("backend".to_string()),
+        });
+        let job_id = started.job_id.expect("background job_id");
+
+        let jobs = engine.jobs_list();
+        let entry = jobs.iter().find(|j| j.job_id == job_id).expect("job in jobs_list");
+        assert_eq!(entry.label.as_deref(), Some("worker-alpha"));
+        assert_eq!(entry.agent_kind.as_deref(), Some("claude"));
+        assert_eq!(entry.role.as_deref(), Some("backend"));
+        assert!(!entry.is_pty);
+        assert!(entry.started_at > 0);
+        assert!(entry.pid > 0);
+
+        let waited = engine
+            .proc_wait(&ProcWaitParams {
+                job_id: job_id.clone(),
+                until_regex: None,
+                timeout_ms: 5_000,
+                detect_prompts: false,
+            })
+            .expect("proc_wait");
+        assert!(!waited.running);
+        assert_eq!(waited.exit_code, Some(0));
+
+        let jobs_after = engine.jobs_list();
+        let after = jobs_after.iter().find(|j| j.job_id == job_id).unwrap();
+        assert_eq!(after.status, "exited");
+    }
+
+    #[test]
+    fn proc_ctl_resize_updates_pty_winsize() {
+        let engine = make_engine();
+        let started = engine.exec_run(&ExecRunParams {
+            session_id: "pty-s1".to_string(),
+            cmd: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "sleep 0.3; stty size; exit 0".to_string(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pty".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: Some("pty-resize".to_string()),
+            agent_kind: Some("shell".to_string()),
+            role: None,
+        });
+        let job_id = started.job_id.expect("pty job_id");
+
+        let jobs = engine.jobs_list();
+        let entry = jobs.iter().find(|j| j.job_id == job_id).unwrap();
+        assert!(entry.is_pty);
+
+        let resized = engine
+            .proc_ctl(&ProcCtlParams {
+                job_id: job_id.clone(),
+                action: "resize".to_string(),
+                data: None,
+                signal: None,
+                cursor: None,
+                cols: Some(132),
+                rows: Some(42),
+            })
+            .expect("resize succeeds on PTY");
+        assert!(resized.job_id.as_deref() == Some(job_id.as_str()));
+
+        let waited = engine
+            .proc_wait(&ProcWaitParams {
+                job_id,
+                until_regex: None,
+                timeout_ms: 5_000,
+                detect_prompts: false,
+            })
+            .expect("proc_wait");
+        assert_eq!(waited.exit_code, Some(0));
+        assert!(
+            waited.stdout.contains("42 132"),
+            "expected '42 132' from stty size, got: {:?}",
+            waited.stdout
+        );
+    }
+
+    #[test]
+    fn subscribe_job_streams_chunks_and_exit() {
+        let engine = make_engine();
+        let started = engine.exec_run(&ExecRunParams {
+            session_id: "sub-s1".to_string(),
+            cmd: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo line1; sleep 0.05; echo line2".to_string(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            mode: "pipe".to_string(),
+            timeout_ms: 5_000,
+            cache: false,
+            compact: false,
+            background: true,
+            label: None,
+            agent_kind: None,
+            role: None,
+        });
+        let job_id = started.job_id.expect("background job_id");
+
+        let mut chunks = String::new();
+        let mut saw_exit = None;
+        let mut last_cursor = 0usize;
+
+        engine
+            .subscribe_job(&job_id, 0, |ev| {
+                match ev {
+                    StreamEvent::Chunk { data, cursor, .. } => {
+                        chunks.push_str(&data);
+                        assert!(cursor >= last_cursor);
+                        last_cursor = cursor;
+                    }
+                    StreamEvent::PromptDetected { .. } => {}
+                    StreamEvent::Exit { exit_code, .. } => {
+                        saw_exit = Some(exit_code);
+                    }
+                }
+                true
+            })
+            .expect("subscribe_job");
+
+        assert!(chunks.contains("line1"), "chunks: {chunks:?}");
+        assert!(chunks.contains("line2"), "chunks: {chunks:?}");
+        assert_eq!(saw_exit, Some(Some(0)));
+        assert!(last_cursor > 0);
     }
 }

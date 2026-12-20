@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use slim_term_proto::{
     CtxBundleParams, DaemonRequest, DaemonResponse, ExecBatchParams, ExecRunParams,
-    FsBuiltinParams, FsFindParams, FsGrepParams, FsSymbolsParams, IndexWorkspaceParams,
-    ProcCtlParams, ProcWaitParams, default_socket_path,
+    FileLeaseParams, FsBuiltinParams, FsFindParams, FsGrepParams, FsSymbolsParams,
+    IndexWorkspaceParams, ProcCtlParams, ProcSubscribeParams, ProcWaitParams, SessionPolicyParams,
+    default_socket_path,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -30,6 +31,12 @@ fn main() {
         "batch" => cmd_batch(&args[1..]),
         "wait" => cmd_wait(&args[1..]),
         "ctl" => cmd_ctl(&args[1..]),
+        "resize" => cmd_resize(&args[1..]),
+        "subscribe" => cmd_subscribe(&args[1..]),
+        "jobs" => send_and_print(&DaemonRequest::JobsList),
+        "tmux" => cmd_tmux(&args[1..]),
+        "policy" => cmd_policy(&args[1..]),
+        "lease" => cmd_lease(&args[1..]),
         "sessions" => send_and_print(&DaemonRequest::SessionsList),
         "stats" => send_and_print(&DaemonRequest::Stats),
         other => {
@@ -50,12 +57,19 @@ fn print_usage() {
            find <workspace> [query] [--glob <g>] [--limit N]\n\
            grep <workspace> <pattern> [--glob <g>] [--regex] [-i] [--limit N]\n\
            symbols <workspace> [query] [--file <f>] [--kind <k>] [--limit N]\n\
-           ctx <workspace> [query] [--grep <pat>] [--symbol <sym>] [--no-git] [--max-tokens N]\n\
+           ctx <workspace> [query] [--grep <pat>] [--symbol <sym>] [--no-git] [--max-tokens N] [--session s] [--context p1,p2]\n\
            builtin <op> [args...] [--session s] [--cwd dir]\n\
-           exec <cmd> [--session s1] [--cwd .] [--mode auto|tier0|pipe|pty] [--bg] [--timeout MS]\n\
+           exec <cmd> [--session s1] [--cwd .] [--mode auto|tier0|pipe|pty] [--bg] [--timeout MS] [--label L] [--agent-kind K] [--role R]\n\
            batch <cmd1> <cmd2> ... [--concurrency N] [--cwd dir] [--session s]\n\
            wait <job_id> [--until regex] [--timeout MS]\n\
-           ctl <job_id> <action> [data] [--signal N] [--cursor N]\n\
+           ctl <job_id> <action> [data] [--signal N] [--cursor N] [--cols N] [--rows N]\n\
+           resize <job_id> <cols> <rows>\n\
+           subscribe <job_id> [--cursor N]\n\
+           jobs\n\
+           tmux list|attach <target> [--label L] [--cols N] [--rows N]\n\
+           policy set <session> [--read r1,r2] [--write w1,w2] [--deny c1,c2] [--context p1,p2] [--qos high|normal|background]\n\
+           policy get <session>\n\
+           lease acquire|release|check|list <session> [paths...]\n\
            sessions\n\
            stats\n\
            mcp"
@@ -323,7 +337,9 @@ fn cmd_symbols(args: &[String]) {
 
 fn cmd_ctx(args: &[String]) {
     let Some(ws) = args.first() else {
-        eprintln!("usage: slim-term ctx <workspace> [query] [--grep <pat>] [--symbol <sym>] [--no-git] [--max-tokens N]");
+        eprintln!(
+            "usage: slim-term ctx <workspace> [query] [--grep <pat>] [--symbol <sym>] [--no-git] [--max-tokens N] [--session s] [--context p1,p2]"
+        );
         std::process::exit(2);
     };
     let mut query = None;
@@ -331,6 +347,8 @@ fn cmd_ctx(args: &[String]) {
     let mut symbol_query = None;
     let mut include_git = true;
     let mut max_tokens = 4000usize;
+    let mut session_id = None;
+    let mut context_paths = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -349,6 +367,16 @@ fn cmd_ctx(args: &[String]) {
                     max_tokens = v;
                 }
             }
+            "--session" => {
+                i += 1;
+                session_id = args.get(i).cloned();
+            }
+            "--context" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    context_paths.extend(split_csv(v));
+                }
+            }
             val if query.is_none() => query = Some(val.to_string()),
             _ => {}
         }
@@ -361,6 +389,8 @@ fn cmd_ctx(args: &[String]) {
         symbol_query,
         include_git,
         max_tokens,
+        session_id,
+        context_paths,
     }));
 }
 
@@ -406,7 +436,9 @@ fn cmd_builtin(args: &[String]) {
 
 fn cmd_exec(args: &[String]) {
     let Some(cmd) = args.first() else {
-        eprintln!("usage: slim-term exec <cmd> [--session s1] [--cwd .] [--mode auto|tier0|pipe|pty] [--bg] [--timeout MS]");
+        eprintln!(
+            "usage: slim-term exec <cmd> [--session s1] [--cwd .] [--mode auto|tier0|pipe|pty] [--bg] [--timeout MS] [--label L] [--agent-kind K] [--role R]"
+        );
         std::process::exit(2);
     };
     let mut session_id = "default".to_string();
@@ -416,6 +448,9 @@ fn cmd_exec(args: &[String]) {
     let mut timeout_ms = 30_000u64;
     let mut cache = true;
     let mut compact = true;
+    let mut label = None;
+    let mut agent_kind = None;
+    let mut role = None;
     let mut extra_args = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -445,6 +480,18 @@ fn cmd_exec(args: &[String]) {
             }
             "--no-cache" => cache = false,
             "--no-compact" => compact = false,
+            "--label" => {
+                i += 1;
+                label = args.get(i).cloned();
+            }
+            "--agent-kind" => {
+                i += 1;
+                agent_kind = args.get(i).cloned();
+            }
+            "--role" => {
+                i += 1;
+                role = args.get(i).cloned();
+            }
             val => extra_args.push(val.to_string()),
         }
         i += 1;
@@ -461,6 +508,9 @@ fn cmd_exec(args: &[String]) {
         cache,
         compact,
         background,
+        label,
+        agent_kind,
+        role,
     }));
 }
 
@@ -510,6 +560,9 @@ fn cmd_batch(args: &[String]) {
             cache: true,
             compact: true,
             background: false,
+            label: None,
+            agent_kind: None,
+            role: None,
         })
         .collect();
     send_and_print(&DaemonRequest::ExecBatch(ExecBatchParams { jobs, concurrency }));
@@ -551,7 +604,9 @@ fn cmd_wait(args: &[String]) {
 
 fn cmd_ctl(args: &[String]) {
     if args.len() < 2 {
-        eprintln!("usage: slim-term ctl <job_id> <action> [data] [--signal N] [--cursor N]");
+        eprintln!(
+            "usage: slim-term ctl <job_id> <action> [data] [--signal N] [--cursor N] [--cols N] [--rows N]"
+        );
         std::process::exit(2);
     }
     let job_id = args[0].clone();
@@ -559,6 +614,8 @@ fn cmd_ctl(args: &[String]) {
     let mut data = None;
     let mut signal = None;
     let mut cursor = None;
+    let mut cols = None;
+    let mut rows = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -569,6 +626,14 @@ fn cmd_ctl(args: &[String]) {
             "--cursor" => {
                 i += 1;
                 cursor = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--cols" => {
+                i += 1;
+                cols = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--rows" => {
+                i += 1;
+                rows = args.get(i).and_then(|s| s.parse().ok());
             }
             val if data.is_none() => data = Some(val.to_string()),
             _ => {}
@@ -581,6 +646,254 @@ fn cmd_ctl(args: &[String]) {
         data,
         signal,
         cursor,
+        cols,
+        rows,
+    }));
+}
+
+fn cmd_resize(args: &[String]) {
+    if args.len() < 3 {
+        eprintln!("usage: slim-term resize <job_id> <cols> <rows>");
+        std::process::exit(2);
+    }
+    let job_id = args[0].clone();
+    let Ok(cols) = args[1].parse::<u16>() else {
+        eprintln!("invalid cols: {}", args[1]);
+        std::process::exit(2);
+    };
+    let Ok(rows) = args[2].parse::<u16>() else {
+        eprintln!("invalid rows: {}", args[2]);
+        std::process::exit(2);
+    };
+    send_and_print(&DaemonRequest::ProcCtl(ProcCtlParams {
+        job_id,
+        action: "resize".to_string(),
+        data: None,
+        signal: None,
+        cursor: None,
+        cols: Some(cols),
+        rows: Some(rows),
+    }));
+}
+
+fn cmd_subscribe(args: &[String]) {
+    let Some(job_id) = args.first() else {
+        eprintln!("usage: slim-term subscribe <job_id> [--cursor N]");
+        std::process::exit(2);
+    };
+    let mut cursor = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--cursor" {
+            i += 1;
+            cursor = args.get(i).and_then(|s| s.parse().ok());
+        }
+        i += 1;
+    }
+
+    let req = DaemonRequest::ProcSubscribe(ProcSubscribeParams {
+        job_id: job_id.clone(),
+        cursor,
+    });
+    let mut stream = match connect_or_spawn() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let payload = serde_json::to_string(&req).unwrap();
+    if let Err(e) = stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+    {
+        eprintln!("error: socket write failed: {e}");
+        std::process::exit(1);
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut stdout = io::stdout().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if writeln!(stdout, "{trimmed}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    if v.get("event").and_then(Value::as_str) == Some("exit") {
+                        break;
+                    }
+                    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: socket read failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn cmd_tmux(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("list") => send_and_print(&DaemonRequest::TmuxList),
+        Some("attach") => {
+            let Some(target) = args.get(1) else {
+                eprintln!("usage: slim-term tmux attach <target> [--label L] [--cols N] [--rows N]");
+                std::process::exit(2);
+            };
+            let mut label = None;
+            let mut cols = None;
+            let mut rows = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--label" => {
+                        i += 1;
+                        label = args.get(i).cloned();
+                    }
+                    "--cols" => {
+                        i += 1;
+                        cols = args.get(i).and_then(|s| s.parse().ok());
+                    }
+                    "--rows" => {
+                        i += 1;
+                        rows = args.get(i).and_then(|s| s.parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            send_and_print(&DaemonRequest::TmuxAttach {
+                target: target.clone(),
+                label,
+                cols,
+                rows,
+            });
+        }
+        _ => {
+            eprintln!("usage: slim-term tmux list|attach <target> [--label L] [--cols N] [--rows N]");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn cmd_policy(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("set") => {
+            let Some(session_id) = args.get(1) else {
+                eprintln!(
+                    "usage: slim-term policy set <session> [--read r1,r2] [--write w1,w2] [--deny c1,c2] [--context p1,p2] [--qos high|normal|background]"
+                );
+                std::process::exit(2);
+            };
+            let mut read_roots = Vec::new();
+            let mut write_roots = Vec::new();
+            let mut deny_cmds = Vec::new();
+            let mut context_paths = Vec::new();
+            let mut qos = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--read" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            read_roots.extend(split_csv(v));
+                        }
+                    }
+                    "--write" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            write_roots.extend(split_csv(v));
+                        }
+                    }
+                    "--deny" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            deny_cmds.extend(split_csv(v));
+                        }
+                    }
+                    "--context" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            context_paths.extend(split_csv(v));
+                        }
+                    }
+                    "--qos" => {
+                        i += 1;
+                        qos = args.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            send_and_print(&DaemonRequest::SetSessionPolicy(SessionPolicyParams {
+                session_id: session_id.clone(),
+                read_roots,
+                write_roots,
+                deny_cmds,
+                context_paths,
+                qos,
+            }));
+        }
+        Some("get") => {
+            let Some(session_id) = args.get(1) else {
+                eprintln!("usage: slim-term policy get <session>");
+                std::process::exit(2);
+            };
+            send_and_print(&DaemonRequest::GetSessionPolicy {
+                session_id: session_id.clone(),
+            });
+        }
+        _ => {
+            eprintln!(
+                "usage:\n  slim-term policy set <session> [--read r1,r2] [--write w1,w2] [--deny c1,c2] [--context p1,p2] [--qos high|normal|background]\n  slim-term policy get <session>"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_lease(args: &[String]) {
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!("usage: slim-term lease acquire|release|check|list <session> [paths...]");
+        std::process::exit(2);
+    };
+    if !matches!(action, "acquire" | "release" | "check" | "list") {
+        eprintln!("usage: slim-term lease acquire|release|check|list <session> [paths...]");
+        std::process::exit(2);
+    }
+    let (session_id, paths) = if action == "list" && args.len() < 2 {
+        ("default".to_string(), Vec::new())
+    } else {
+        let Some(sid) = args.get(1) else {
+            eprintln!("usage: slim-term lease {action} <session> [paths...]");
+            std::process::exit(2);
+        };
+        (sid.clone(), args[2..].to_vec())
+    };
+    send_and_print(&DaemonRequest::FileLease(FileLeaseParams {
+        action: action.to_string(),
+        session_id,
+        paths,
     }));
 }
 
@@ -691,6 +1004,26 @@ fn handle_mcp_tool_call(id: Value, params: &Value) -> Value {
         "proc_ctl" => serde_json::from_value(arguments)
             .map(DaemonRequest::ProcCtl)
             .map_err(|e| e.to_string()),
+        "jobs_list" => Ok(DaemonRequest::JobsList),
+        "tmux_list" => Ok(DaemonRequest::TmuxList),
+        "session_policy" => match arguments.get("action").and_then(Value::as_str) {
+            Some("set") => serde_json::from_value::<SessionPolicyParams>(arguments)
+                .map(DaemonRequest::SetSessionPolicy)
+                .map_err(|e| e.to_string()),
+            Some("get") => {
+                let session_id = arguments
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                Ok(DaemonRequest::GetSessionPolicy { session_id })
+            }
+            Some(other) => Err(format!("session_policy action must be 'set' or 'get', got '{other}'")),
+            None => Err("session_policy requires 'action' ('set' or 'get')".to_string()),
+        },
+        "file_lease" => serde_json::from_value(arguments)
+            .map(DaemonRequest::FileLease)
+            .map_err(|e| e.to_string()),
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -745,7 +1078,9 @@ fn mcp_tools_schema() -> Value {
                     "grep": { "type": "string" },
                     "symbol_query": { "type": "string" },
                     "include_git": { "type": "boolean", "default": true },
-                    "max_tokens": { "type": "integer", "default": 4000 }
+                    "max_tokens": { "type": "integer", "default": 4000 },
+                    "session_id": { "type": "string" },
+                    "context_paths": { "type": "array", "items": { "type": "string" }, "default": [] }
                 },
                 "required": ["workspace"]
             }
@@ -825,7 +1160,10 @@ fn mcp_tools_schema() -> Value {
                     "timeout_ms": { "type": "integer", "default": 30000 },
                     "cache": { "type": "boolean", "default": true },
                     "compact": { "type": "boolean", "default": true },
-                    "background": { "type": "boolean", "default": false }
+                    "background": { "type": "boolean", "default": false },
+                    "label": { "type": "string" },
+                    "agent_kind": { "type": "string", "enum": ["claude", "codex", "agy", "tmux", "shell"] },
+                    "role": { "type": "string" }
                 },
                 "required": ["cmd"]
             }
@@ -858,17 +1196,65 @@ fn mcp_tools_schema() -> Value {
         },
         {
             "name": "proc_ctl",
-            "description": "Control a background job: status, stdin, signal, kill, or tail output from a cursor.",
+            "description": "Control a background job: status, stdin, signal, kill, tail output from a cursor, or resize a PTY.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["status", "stdin", "signal", "kill", "tail"] },
+                    "action": { "type": "string", "enum": ["status", "stdin", "signal", "kill", "tail", "resize"] },
                     "data": { "type": "string" },
                     "signal": { "type": "integer" },
-                    "cursor": { "type": "integer" }
+                    "cursor": { "type": "integer" },
+                    "cols": { "type": "integer" },
+                    "rows": { "type": "integer" }
                 },
                 "required": ["job_id", "action"]
+            }
+        },
+        {
+            "name": "jobs_list",
+            "description": "List all active and completed background jobs with agent metadata, status, PID, cwd, and prompt state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "tmux_list",
+            "description": "List all active tmux panes across sessions (returns empty list if tmux is not installed or no server is running).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "session_policy",
+            "description": "Set or get per-session folder jails (read_roots, write_roots), command deny-list, pinned context paths, and QoS class.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["set", "get"] },
+                    "session_id": { "type": "string" },
+                    "read_roots": { "type": "array", "items": { "type": "string" } },
+                    "write_roots": { "type": "array", "items": { "type": "string" } },
+                    "deny_cmds": { "type": "array", "items": { "type": "string" } },
+                    "context_paths": { "type": "array", "items": { "type": "string" } },
+                    "qos": { "type": "string", "enum": ["high", "normal", "background"] }
+                },
+                "required": ["action", "session_id"]
+            }
+        },
+        {
+            "name": "file_lease",
+            "description": "Sub-10us cooperative file-lease broker across agent sessions: atomic acquire, release, check, or list active file leases.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["acquire", "release", "check", "list"] },
+                    "session_id": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "default": [] }
+                },
+                "required": ["action", "session_id"]
             }
         }
     ])
