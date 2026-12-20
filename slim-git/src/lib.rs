@@ -1,6 +1,7 @@
 pub mod mcp;
 pub mod repo;
 pub mod shadow;
+pub mod worktree;
 
 #[cfg(test)]
 mod tests {
@@ -274,7 +275,7 @@ mod tests {
         }))
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
 
         let head_resp = handle_jsonrpc(&json!({
             "jsonrpc": "2.0",

@@ -3,6 +3,10 @@ use crate::shadow::{
     add_peer, apply_peer, create_shadow_snapshot, diff_peer, list_peers, restore_snapshot,
     sync_pull, sync_push,
 };
+use crate::worktree::{
+    detect_conflicts, diff_worktree, gc_worktrees, list_worktrees, merge_worktree,
+    remove_worktree, spawn_worktree, warm_pool,
+};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -224,6 +228,24 @@ fn tool_definitions() -> Value {
                     "name": { "type": "string", "description": "Branch name (for create/switch)" }
                 }
             }
+        },
+        {
+            "name": "git_worktree",
+            "description": "Zero-byte APFS clonefile(2) worktrees (<1ms from warm pool, ~2ms direct), pre-warmed cache hydration, and <2ms multi-agent conflict radar.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "repo": { "type": "string", "description": "Path to git repository (defaults to cwd)" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["spawn", "warm", "list", "conflicts", "diff", "merge", "rm", "gc"]
+                    },
+                    "name": { "type": "string", "description": "Worktree name (for spawn/diff/merge/rm)" },
+                    "with_cache": { "type": "boolean", "description": "Include .build/target/node_modules via 0-byte APFS clonefile" },
+                    "count": { "type": "integer", "description": "Pool size for warm action (default: 3)" }
+                }
+            }
         }
     ])
 }
@@ -316,6 +338,42 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required argument 'action'".to_string())?;
             handle_branch_tool(&root, action, args)
+        }
+        "git_worktree" => {
+            let root = resolve_repo_arg(args)?;
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            let with_cache = args.get("with_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+            match action {
+                "spawn" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
+                    serde_json::to_value(spawn_worktree(&root, name, with_cache)?).map_err(|e| e.to_string())
+                }
+                "warm" => {
+                    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                    let n = warm_pool(&root, count, with_cache)?;
+                    Ok(json!({ "warmed": n, "with_cache": with_cache }))
+                }
+                "list" => serde_json::to_value(list_worktrees(&root)?).map_err(|e| e.to_string()),
+                "conflicts" => serde_json::to_value(detect_conflicts(&root)?).map_err(|e| e.to_string()),
+                "diff" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
+                    Ok(Value::String(diff_worktree(&root, name, 32_000)?))
+                }
+                "merge" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
+                    serde_json::to_value(merge_worktree(&root, name)?).map_err(|e| e.to_string())
+                }
+                "rm" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or("missing 'name'")?;
+                    remove_worktree(&root, name)?;
+                    Ok(json!({ "removed": name }))
+                }
+                "gc" => Ok(json!({ "removed": gc_worktrees(&root)? })),
+                _ => Err(format!("unknown git_worktree action: {action}")),
+            }
         }
         _ => Err(format!("unknown tool: {name}")),
     }

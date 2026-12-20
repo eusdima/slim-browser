@@ -4,6 +4,10 @@ use slim_git::shadow::{
     add_peer, apply_peer, create_shadow_snapshot, diff_peer, list_peers, remove_peer,
     restore_snapshot, serve, sync_pull, sync_push,
 };
+use slim_git::worktree::{
+    detect_conflicts, diff_worktree, gc_worktrees, list_worktrees, merge_worktree,
+    remove_worktree, spawn_worktree, warm_pool,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -26,6 +30,9 @@ USAGE:
   slim-git serve [--port 9449] [--repo <path>]
   slim-git sync [push|pull|diff|apply] <peer>
   slim-git watch <peer> [--interval 5]
+  slim-git wt spawn <name> [--with-cache] [--json]
+  slim-git wt warm [count] [--with-cache]
+  slim-git wt list|conflicts|diff <name>|merge <name>|rm <name>|gc [--json]
   slim-git mcp",
         env!("CARGO_PKG_VERSION")
     );
@@ -347,6 +354,104 @@ fn run(args: &[String]) -> Result<(), String> {
                     Err(e) => eprintln!("watch sync error: {e}"),
                 }
                 std::thread::sleep(Duration::from_secs(interval_secs));
+            }
+        }
+        "wt" | "worktree" => {
+            let root = find_git_root(&PathBuf::from("."))?;
+            let action = rest.first().map(|s| s.as_str()).unwrap_or("list");
+            let with_cache = rest.iter().any(|a| a == "--with-cache");
+            match action {
+                "spawn" => {
+                    let name = rest.get(1).ok_or_else(|| "usage: slim-git wt spawn <name> [--with-cache]".to_string())?;
+                    let info = spawn_worktree(&root, name, with_cache)?;
+                    if want_json {
+                        println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                    } else {
+                        println!(
+                            "Spawned CoW worktree '{}' at {} ({} µs, pool={}, cache={})",
+                            info.name, info.path, info.duration_us, info.from_pool, info.with_cache
+                        );
+                    }
+                    Ok(())
+                }
+                "warm" => {
+                    let count: usize = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+                    let created = warm_pool(&root, count, with_cache)?;
+                    println!("Warmed {created} APFS CoW worktree slot(s) (cache={with_cache})");
+                    Ok(())
+                }
+                "list" => {
+                    let list = list_worktrees(&root)?;
+                    if want_json {
+                        println!("{}", serde_json::to_string_pretty(&list).unwrap());
+                    } else if list.is_empty() {
+                        println!("No active slim-git worktrees.");
+                    } else {
+                        for wt in list {
+                            println!(
+                                "{:<16} dirty={:<3} cache={:<5} {}",
+                                wt.name, wt.dirty_files, wt.with_cache, wt.path
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                "conflicts" => {
+                    let rep = detect_conflicts(&root)?;
+                    if want_json {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                    } else if rep.conflicts.is_empty() {
+                        println!(
+                            "0 conflicts across {} worktree(s) [{} µs]",
+                            rep.worktrees_scanned, rep.duration_us
+                        );
+                    } else {
+                        println!(
+                            "{} conflict(s) across {} worktree(s) [{} µs]:",
+                            rep.conflicts.len(),
+                            rep.worktrees_scanned,
+                            rep.duration_us
+                        );
+                        for c in rep.conflicts {
+                            println!("  {} -> [{}]", c.path, c.worktrees.join(", "));
+                        }
+                    }
+                    Ok(())
+                }
+                "diff" => {
+                    let name = rest.get(1).ok_or_else(|| "usage: slim-git wt diff <name>".to_string())?;
+                    let d = diff_worktree(&root, name, 64_000)?;
+                    print!("{d}");
+                    Ok(())
+                }
+                "merge" => {
+                    let name = rest.get(1).ok_or_else(|| "usage: slim-git wt merge <name>".to_string())?;
+                    let rep = merge_worktree(&root, name)?;
+                    if want_json {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                    } else {
+                        println!(
+                            "Merged '{}' ({} copied, {} deleted) in {} µs",
+                            rep.worktree,
+                            rep.copied_files.len(),
+                            rep.deleted_files.len(),
+                            rep.duration_us
+                        );
+                    }
+                    Ok(())
+                }
+                "rm" | "remove" => {
+                    let name = rest.get(1).ok_or_else(|| "usage: slim-git wt rm <name>".to_string())?;
+                    remove_worktree(&root, name)?;
+                    println!("Removed worktree '{name}'");
+                    Ok(())
+                }
+                "gc" => {
+                    let n = gc_worktrees(&root)?;
+                    println!("Removed {n} worktree(s) / pool dir(s)");
+                    Ok(())
+                }
+                other => Err(format!("unknown wt action: {other}")),
             }
         }
         other => Err(format!("unknown command: {other} (run `slim-git --help`)")),
