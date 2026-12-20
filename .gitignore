@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+bin/lightpanda
+*.sqlite*
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+/tmp/
